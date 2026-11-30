@@ -4052,11 +4052,14 @@ func TestMatchesSingleLevelWildcard(t *testing.T) {
 	}
 }
 
-// MockStorageHook provides StoredRetainedMessages for testing
+// MockStorageHook provides StoredRetainedMessages for testing. Set shared to
+// true to simulate the cluster-wide Redis store, which provides SharedRetainedStore.
 type MockStorageHook struct {
 	HookBase
 	retainedMessages []storage.Message
 	shouldError      bool
+	shared           bool
+	calls            atomic.Int64
 }
 
 func (h *MockStorageHook) ID() string {
@@ -4064,10 +4067,14 @@ func (h *MockStorageHook) ID() string {
 }
 
 func (h *MockStorageHook) Provides(b byte) bool {
+	if b == SharedRetainedStore {
+		return h.shared
+	}
 	return b == StoredRetainedMessages
 }
 
 func (h *MockStorageHook) StoredRetainedMessages() ([]storage.Message, error) {
+	h.calls.Add(1)
 	if h.shouldError {
 		return nil, io.ErrUnexpectedEOF
 	}
@@ -4099,6 +4106,7 @@ func TestPublishRetainedToClientWithRedis(t *testing.T) {
 	mockHook := &MockStorageHook{
 		retainedMessages: []storage.Message{redisMsg},
 		shouldError:      false,
+		shared:           true,
 	}
 	_ = s.AddHook(mockHook, nil)
 
@@ -4152,6 +4160,7 @@ func TestPublishRetainedToClientRedisOverwritesLocal(t *testing.T) {
 	mockHook := &MockStorageHook{
 		retainedMessages: []storage.Message{redisMsg},
 		shouldError:      false,
+		shared:           true,
 	}
 	_ = s.AddHook(mockHook, nil)
 
@@ -4196,6 +4205,7 @@ func TestPublishRetainedToClientRedisErrorFallback(t *testing.T) {
 	mockHook := &MockStorageHook{
 		retainedMessages: nil,
 		shouldError:      true,
+		shared:           true,
 	}
 	_ = s.AddHook(mockHook, nil)
 
@@ -4219,6 +4229,40 @@ func TestPublishRetainedToClientRedisErrorFallback(t *testing.T) {
 
 	// The Redis lookup failed, so the local message is served instead.
 	require.Contains(t, string(<-receiverBuf), "local message")
+}
+
+// TestPublishRetainedToClientSkipsStoreForLocalStore verifies that a store which
+// is not shared between nodes (the single-node Badger/Bolt/Redis hooks) is not
+// scanned on every subscribe: the local retained index is authoritative there.
+func TestPublishRetainedToClientSkipsStoreForLocalStore(t *testing.T) {
+	s := newServer()
+	hook := &MockStorageHook{shared: false}
+	require.NoError(t, s.AddHook(hook, nil))
+
+	cl, _, _ := newTestClient()
+	s.Clients.Add(cl)
+
+	const subscribes = 5
+	for i := 0; i < subscribes; i++ {
+		s.publishRetainedToClient(cl, packets.Subscription{Filter: "no/matching/topic"}, false)
+	}
+
+	require.Zero(t, hook.calls.Load(), "the local retained index must not trigger a full store scan")
+}
+
+// TestPublishRetainedToClientMergesSharedStore verifies that the cluster-wide
+// store is still merged into the retained messages sent to a new subscriber.
+func TestPublishRetainedToClientMergesSharedStore(t *testing.T) {
+	s := newServer()
+	hook := &MockStorageHook{shared: true}
+	require.NoError(t, s.AddHook(hook, nil))
+
+	cl, _, _ := newTestClient()
+	s.Clients.Add(cl)
+
+	s.publishRetainedToClient(cl, packets.Subscription{Filter: "no/matching/topic"}, false)
+
+	require.Equal(t, int64(1), hook.calls.Load(), "the shared store must be merged for every subscribe")
 }
 
 // TestShouldSkipRetainedMessage tests the shouldSkipRetainedMessage helper function
@@ -4272,6 +4316,7 @@ func TestMergeRetainedMessagesFromRedis(t *testing.T) {
 	mockHook := &MockStorageHook{
 		retainedMessages: []storage.Message{redisMsg},
 		shouldError:      false,
+		shared:           true,
 	}
 	_ = s.AddHook(mockHook, nil)
 

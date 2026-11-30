@@ -60,6 +60,10 @@ const (
 	StoredSubscriptionsByCid
 	StoredInflightMessagesByCid
 	StoredRetainedMessageByTopic
+
+	// SharedRetainedStore indicates the retained message store is shared by
+	// multiple broker nodes, so a node's local retained index may lag behind it.
+	SharedRetainedStore
 )
 
 var (

@@ -106,6 +106,7 @@ func TestProvides(t *testing.T) {
 	require.True(t, h.Provides(mqtt.StoredClients))
 	require.True(t, h.Provides(mqtt.StoredInflightMessages))
 	require.True(t, h.Provides(mqtt.StoredRetainedMessages))
+	require.False(t, h.Provides(mqtt.SharedRetainedStore))
 	require.True(t, h.Provides(mqtt.StoredSubscriptions))
 	require.True(t, h.Provides(mqtt.StoredSysInfo))
 	require.False(t, h.Provides(mqtt.OnACLCheck))
