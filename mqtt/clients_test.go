@@ -7,8 +7,10 @@ package mqtt
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -204,6 +206,44 @@ func TestClientsGetByListener(t *testing.T) {
 	require.NotEmpty(t, clients)
 	require.Equal(t, 1, len(clients))
 	require.Equal(t, "tcp1", clients[0].Net.Listener)
+}
+
+// Regression for #197: GetByListener holds RLock and calls Len(), which takes
+// RLock again. A waiting writer can deadlock the second RLock.
+func TestClientsGetByListenerDeadlock(t *testing.T) {
+	const (
+		workers    = 16
+		iterations = 1000
+	)
+
+	clients := NewClients()
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				clients.GetByListener("tcp")
+			}
+		}()
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				clients.Delete(fmt.Sprintf("c-%d-%d", id, j))
+			}
+		}(i)
+	}
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deadlock in Clients.GetByListener (#197)")
+	}
 }
 
 func TestNewClient(t *testing.T) {
