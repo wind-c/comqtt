@@ -1270,7 +1270,7 @@ func (s *Server) publishRetainedToClient(cl *Client, sub packets.Subscription, e
 	sub.FwdRetainedFlag = true
 	localMessages := s.Topics.Messages(sub.Filter)
 
-	if s.hooks.Provides(StoredRetainedMessages) {
+	if s.hooks.Provides(SharedRetainedStore) {
 		localMessages = s.mergeRetainedMessagesFromRedis(localMessages, sub.Filter)
 	}
 

@@ -88,6 +88,7 @@ func (s *Storage) Provides(b byte) bool {
 		mqtt.StoredClients,
 		mqtt.StoredInflightMessages,
 		mqtt.StoredRetainedMessages,
+		mqtt.SharedRetainedStore,
 		mqtt.StoredSubscriptions,
 		mqtt.StoredSysInfo,
 	}, []byte{b})
