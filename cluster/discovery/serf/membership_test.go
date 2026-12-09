@@ -3,9 +3,11 @@ package serf
 import (
 	"os"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/hashicorp/serf/serf"
 	"github.com/stretchr/testify/assert"
 	"github.com/wind-c/comqtt/v2/cluster/log"
 	"github.com/wind-c/comqtt/v2/cluster/utils"
@@ -104,6 +106,42 @@ func TestSendToNode(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Did not receive the message in membership2")
 	}
+}
+
+func TestStopRacingEventSend(t *testing.T) {
+	bindPort, err := utils.GetFreePort()
+	assert.NoError(t, err)
+	conf := &config.Cluster{
+		BindAddr: "127.0.0.1",
+		BindPort: bindPort,
+		NodeName: "test-node-stop",
+	}
+	membership := New(conf, make(chan []byte))
+	err = membership.Setup()
+	assert.NoError(t, err)
+
+	// Hammer serfCh the way serf's forwarder goroutines do, then stop
+	// mid-stream. Stop must not close serfCh under an in-flight send.
+	quit := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		evt := serf.MemberEvent{Type: serf.EventMemberJoin}
+		for {
+			select {
+			case membership.serfCh <- evt:
+			case <-quit:
+				return
+			}
+		}
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	membership.Stop()
+	membership.Stop() // Stop must be safe to call twice
+	close(quit)
+	wg.Wait()
 }
 
 func TestSendToOthers(t *testing.T) {

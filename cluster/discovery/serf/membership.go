@@ -7,6 +7,7 @@ package serf
 import (
 	"net"
 	"strconv"
+	"sync"
 
 	"github.com/hashicorp/logutils"
 	"github.com/hashicorp/serf/serf"
@@ -72,6 +73,8 @@ type Membership struct {
 	serfCh     chan serf.Event
 	eventCh    chan *mb.Event
 	msgCh      chan<- []byte
+	doneCh     chan struct{}
+	stopOnce   sync.Once
 	mqttServer *mqtt.Server
 }
 
@@ -81,6 +84,7 @@ func New(conf *config.Cluster, inboundMsgCh chan<- []byte) *Membership {
 		serfCh:  make(chan serf.Event, 256),
 		eventCh: make(chan *mb.Event, 64),
 		msgCh:   inboundMsgCh,
+		doneCh:  make(chan struct{}),
 	}
 }
 
@@ -91,7 +95,7 @@ func (m *Membership) Setup() (err error) {
 		return
 	}
 
-	go m.eventLoop() // start the event loop, will stop when serfCh is closed
+	go m.eventLoop() // start the event loop, stops when doneCh is closed
 
 	if m.config.Members != nil {
 		if len(m.config.Members) > 0 {
@@ -129,17 +133,18 @@ func (m *Membership) Stat() map[string]int64 {
 }
 
 func (m *Membership) Stop() {
-	if err := m.serf.Leave(); err != nil {
-		log.Error("serf leave", "error", err)
-	}
-	if err := m.serf.Shutdown(); err != nil {
-		log.Error("serf shutdown", "error", err)
-	}
-	// this shuts down the event loop, note that this can't be called multiple times
-	// if we need to do so, we could use a bool, sync.Once or recover from the panic
-	if m.serfCh != nil {
-		close(m.serfCh)
-	}
+	m.stopOnce.Do(func() {
+		if err := m.serf.Leave(); err != nil {
+			log.Error("serf leave", "error", err)
+		}
+		if err := m.serf.Shutdown(); err != nil {
+			log.Error("serf shutdown", "error", err)
+		}
+		// stop the event loop. serfCh stays open on purpose: serf's
+		// forwarder goroutines can outlive Shutdown, so closing it here
+		// races with (or panics) a send still in flight.
+		close(m.doneCh)
+	})
 }
 
 func genEvent(tp int, node *serf.Member) *mb.Event {
@@ -155,56 +160,65 @@ func genEvent(tp int, node *serf.Member) *mb.Event {
 }
 
 func (m *Membership) eventLoop() {
-	for e := range m.serfCh {
-		switch e.EventType() {
-		case serf.EventMemberLeave, serf.EventMemberFailed:
-			for _, member := range e.(serf.MemberEvent).Members {
-				if m.isLocal(member) {
-					continue
-				}
-				m.eventCh <- genEvent(mb.EventLeave, &member)
-				onLog(&member, "member leave")
-			}
-		case serf.EventMemberJoin:
-			for _, member := range e.(serf.MemberEvent).Members {
-				if m.isLocal(member) {
-					continue
-				}
-				m.eventCh <- genEvent(mb.EventJoin, &member)
-				onLog(&member, "member join")
-			}
-		case serf.EventMemberUpdate:
-			for _, member := range e.(serf.MemberEvent).Members {
-				if m.isLocal(member) {
-					continue
-				}
-				m.eventCh <- genEvent(mb.EventUpdate, &member)
-				onLog(&member, "member update")
-			}
-		case serf.EventMemberReap:
-			for _, member := range e.(serf.MemberEvent).Members {
-				if m.isLocal(member) {
-					continue
-				}
-				m.eventCh <- genEvent(mb.EventReap, &member)
-				onLog(&member, "member reap")
-			}
-		case serf.EventUser:
-			ue := e.(serf.UserEvent)
-			if ue.Name == m.config.NodeName {
-				continue
-			}
-			m.msgCh <- ue.Payload
-		case serf.EventQuery:
-			q := e.(*serf.Query)
-			if q.SourceNode() == m.config.NodeName {
-				continue
-			}
-			m.msgCh <- q.Payload
-			//m.handleQuery(e.(*serf.Query))
-		default:
-			log.Warn("unknown serf event type", "type", e.EventType())
+	for {
+		select {
+		case <-m.doneCh:
+			return
+		case e := <-m.serfCh:
+			m.handleEvent(e)
 		}
+	}
+}
+
+func (m *Membership) handleEvent(e serf.Event) {
+	switch e.EventType() {
+	case serf.EventMemberLeave, serf.EventMemberFailed:
+		for _, member := range e.(serf.MemberEvent).Members {
+			if m.isLocal(member) {
+				continue
+			}
+			m.eventCh <- genEvent(mb.EventLeave, &member)
+			onLog(&member, "member leave")
+		}
+	case serf.EventMemberJoin:
+		for _, member := range e.(serf.MemberEvent).Members {
+			if m.isLocal(member) {
+				continue
+			}
+			m.eventCh <- genEvent(mb.EventJoin, &member)
+			onLog(&member, "member join")
+		}
+	case serf.EventMemberUpdate:
+		for _, member := range e.(serf.MemberEvent).Members {
+			if m.isLocal(member) {
+				continue
+			}
+			m.eventCh <- genEvent(mb.EventUpdate, &member)
+			onLog(&member, "member update")
+		}
+	case serf.EventMemberReap:
+		for _, member := range e.(serf.MemberEvent).Members {
+			if m.isLocal(member) {
+				continue
+			}
+			m.eventCh <- genEvent(mb.EventReap, &member)
+			onLog(&member, "member reap")
+		}
+	case serf.EventUser:
+		ue := e.(serf.UserEvent)
+		if ue.Name == m.config.NodeName {
+			return
+		}
+		m.msgCh <- ue.Payload
+	case serf.EventQuery:
+		q := e.(*serf.Query)
+		if q.SourceNode() == m.config.NodeName {
+			return
+		}
+		m.msgCh <- q.Payload
+		//m.handleQuery(e.(*serf.Query))
+	default:
+		log.Warn("unknown serf event type", "type", e.EventType())
 	}
 }
 
