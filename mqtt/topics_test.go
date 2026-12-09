@@ -688,6 +688,47 @@ func TestMessagesPattern(t *testing.T) {
 	}
 }
 
+// TestMessagesWhileRetainMessage scans the retained messages with wildcard
+// filters while another goroutine adds and removes a retained message on a
+// matching topic. Run it with -race.
+func TestMessagesWhileRetainMessage(t *testing.T) {
+	index := NewTopicsIndex()
+
+	// Messages returns early when the index has no retained messages.
+	index.RetainMessage(packets.Packet{
+		FixedHeader: packets.FixedHeader{Retain: true},
+		TopicName:   "a/keep",
+		Payload:     []byte("hello"),
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 2000; i++ {
+			index.RetainMessage(packets.Packet{
+				FixedHeader: packets.FixedHeader{Retain: true},
+				TopicName:   "a/b/c",
+				Payload:     []byte("hello"),
+			})
+			index.RetainMessage(packets.Packet{TopicName: "a/b/c"})
+		}
+	}()
+
+	scanning := true
+	for scanning {
+		select {
+		case <-done:
+			scanning = false
+		default:
+			index.Messages("a/#")
+			index.Messages("a/+/c")
+		}
+	}
+
+	require.Len(t, index.Messages("a/#"), 1)
+	require.Empty(t, index.Messages("a/+/c"))
+}
+
 func BenchmarkMessages(b *testing.B) {
 	index := NewTopicsIndex()
 	index.RetainMessage(packets.Packet{TopicName: "a/b/c/d"})

@@ -568,8 +568,8 @@ func (x *TopicsIndex) scanMessages(filter string, d int, n *particle, pks []pack
 			}
 
 			if !hasNext {
-				if adjacent.retainPath != "" {
-					if pk, ok := x.Retained.Get(adjacent.retainPath); ok {
+				if path := adjacent.getRetainPath(); path != "" {
+					if pk, ok := x.Retained.Get(path); ok {
 						pks = append(pks, pk)
 					}
 				}
@@ -587,7 +587,7 @@ func (x *TopicsIndex) scanMessages(filter string, d int, n *particle, pks []pack
 			return x.scanMessages(filter, d+1, particle, pks)
 		}
 
-		if pk, ok := x.Retained.Get(particle.retainPath); ok {
+		if pk, ok := x.Retained.Get(particle.getRetainPath()); ok {
 			pks = append(pks, pk)
 		}
 	}
@@ -808,6 +808,13 @@ func newParticle(key string, parent *particle) *particle {
 		shared:              NewSharedSubscriptions(),
 		inlineSubscriptions: NewInlineSubscriptions(),
 	}
+}
+
+// getRetainPath returns the path of the retained message of the particle.
+func (p *particle) getRetainPath() string {
+	p.Lock()
+	defer p.Unlock()
+	return p.retainPath
 }
 
 // particles is a concurrency safe map of particles.
