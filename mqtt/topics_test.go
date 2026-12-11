@@ -329,6 +329,36 @@ func TestUnsubscribeShared(t *testing.T) {
 	require.Equal(t, 0, count)
 }
 
+func TestUnsubscribeSharedCountIsPerGroup(t *testing.T) {
+	index := NewTopicsIndex()
+
+	// two groups share one filter on this node
+	_, g1Count := index.Subscribe("cl1", packets.Subscription{Filter: "$share/g1/a/b/c", Qos: 1})
+	require.Equal(t, 1, g1Count)
+	_, g2Count := index.Subscribe("cl2", packets.Subscription{Filter: "$share/g2/a/b/c", Qos: 1})
+	require.Equal(t, 1, g2Count)
+
+	final := index.root.particles.get("a").particles.get("b").particles.get("c")
+
+	// removing the only member of g1 must report g1 as empty even though g2
+	// still holds the filter; the cluster hook propagates the removal only
+	// when this count is zero, so a cross-group total leaves g1 registered
+	// on this node for good
+	ok, count := index.Unsubscribe("$share/g1/a/b/c", "cl1")
+	require.True(t, ok)
+	require.Equal(t, 0, count)
+
+	// g2 is untouched by g1's removal
+	_, exists := final.shared.Get("g2", "cl2")
+	require.True(t, exists)
+	require.Equal(t, 1, final.shared.SubsInGroupLen("g2"))
+
+	ok, count = index.Unsubscribe("$share/g2/a/b/c", "cl2")
+	require.True(t, ok)
+	require.Equal(t, 0, count)
+	require.Equal(t, 0, final.shared.Len())
+}
+
 func BenchmarkUnsubscribe(b *testing.B) {
 	index := NewTopicsIndex()
 
