@@ -504,14 +504,22 @@ func (a *Agent) pickNodes(filter string, sharedFilters map[string]bool) (ns []st
 			return ns
 		}
 
+		// the local node is not a candidate here: either it holds no member
+		// of the group, or its member's delivery already failed. forwarding
+		// to ourselves in the second case would drop the message even though
+		// other nodes hold members of the group.
+		candidates := make([]string, 0, len(tmpNs))
 		for _, n := range tmpNs {
-			// The shared subscription is local priority, indicating that it has been sent
-			if n == a.GetLocalName() {
-				return ns
+			if n != a.GetLocalName() {
+				candidates = append(candidates, n)
 			}
 		}
+		if len(candidates) == 0 {
+			return ns
+		}
+
 		// Share subscription Select a node at random
-		n := tmpNs[rand.Intn(len(tmpNs))]
+		n := candidates[rand.Intn(len(candidates))]
 		ns = []string{n}
 		return ns
 	}

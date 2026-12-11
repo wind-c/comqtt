@@ -454,7 +454,9 @@ func (x *TopicsIndex) Unsubscribe(filter, client string) (bool, int) {
 	if shareSub {
 		group, _ := isolateParticle(filter, 1)
 		particle.shared.Delete(group, client)
-		count = particle.shared.Len()
+		// per group, mirroring Subscribe, so the hook sees zero when the
+		// group empties even if other groups still hold the filter
+		count = particle.shared.SubsInGroupLen(group)
 	} else {
 		particle.subscriptions.Delete(client)
 		count = particle.subscriptions.Len()
