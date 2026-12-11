@@ -67,8 +67,9 @@ func (k *KV) Restore(r io.Reader) error {
 func (k *KV) Get(key string) []string {
 	k.RLock()
 	defer k.RUnlock()
-	vs := k.data[key]
-	return vs
+	// hand out a copy, not the backing array: callers iterate it while
+	// Add/Del may be rewriting it under the write lock
+	return append([]string(nil), k.data[key]...)
 }
 
 // Add return true if key is set for the first time
