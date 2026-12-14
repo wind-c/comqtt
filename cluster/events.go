@@ -7,6 +7,7 @@ package cluster
 import (
 	"bytes"
 	"errors"
+	"strings"
 
 	msg "github.com/wind-c/comqtt/v2/cluster/message"
 	"github.com/wind-c/comqtt/v2/mqtt"
@@ -78,6 +79,15 @@ func (h *MqttEventHook) OnPublishedWithSharedFilters(pk packets.Packet, sharedFi
 
 // OnWillSent is called when an LWT message has been issued from a disconnecting client.
 func (h *MqttEventHook) OnWillSent(cl *mqtt.Client, pk packets.Packet) {
+	// sendLWT already routed the will through publishToSubscribers, which
+	// forwards it to the cluster with the shared-filter outcomes attached.
+	// Submitting the packet again here would deliver the will a second time
+	// to every shared group whose local member already received it. $SYS
+	// topics are the exception: the publish path does not forward them to
+	// the cluster, so they still rely on this hook.
+	if !strings.HasPrefix(pk.TopicName, mqtt.SysPrefix) {
+		return
+	}
 	if pk.Connect.ClientIdentifier == "" {
 		pk.Connect.ClientIdentifier = cl.ID
 	}

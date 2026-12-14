@@ -24,6 +24,24 @@ func TestKV_Add(t *testing.T) {
 	require.Equal(t, 2, ln)
 }
 
+func TestKV_Get(t *testing.T) {
+	kv := NewKV()
+	kv.Add("key1", "value1")
+	kv.Add("key1", "value2")
+
+	// the returned slice must be a copy, not the backing array: callers
+	// iterate it while Add/Del may be rewriting the stored one
+	vs := kv.Get("key1")
+	require.Len(t, vs, 2)
+	vs[0] = "tampered"
+	_ = append(vs, "value3")
+	require.ElementsMatch(t, []string{"value1", "value2"}, kv.Get("key1"))
+	require.Len(t, kv.Get("key1"), 2)
+
+	// missing key still reads as empty, never panics
+	require.Empty(t, kv.Get("key9"))
+}
+
 func TestKV_Del(t *testing.T) {
 	kv := NewKV()
 
