@@ -1267,6 +1267,14 @@ func (s *Server) publishRetainedToClient(cl *Client, sub packets.Subscription, e
 		return
 	}
 
+	// SUBSCRIBE decodes a single Subscription Identifier into the singular
+	// Identifier field. The live publish path normalizes this through
+	// Topic.Subscribe (Subscription.Merge), but the retained path receives the
+	// raw decoded subscription, so build the map here too. [MQTT-3.3.4-3]
+	if sub.Identifier > 0 && len(sub.Identifiers) == 0 {
+		sub.Identifiers = map[string]int{sub.Filter: sub.Identifier}
+	}
+
 	sub.FwdRetainedFlag = true
 	localMessages := s.Topics.Messages(sub.Filter)
 
