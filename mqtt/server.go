@@ -1166,6 +1166,10 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		}
 
 		out.PacketID = uint16(i) // [MQTT-2.2.1-4]
+
+		// A packet queued for an offline session has not been transmitted yet, so its first
+		// delivery is not a re-delivery [MQTT-3.3.1-3].
+		out.Unsent = cl.Net.Conn == nil || cl.Closed()
 		sentQuota := atomic.LoadInt32(&cl.State.Inflight.sendQuota)
 
 		if ok := cl.State.Inflight.Set(out); ok { // [MQTT-4.3.2-3] [MQTT-4.3.3-3]

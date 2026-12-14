@@ -879,3 +879,32 @@ func TestClientConnectedAtRoundTrip(t *testing.T) {
 
 	require.True(t, expected.Equal(cl.ConnectedAt))
 }
+
+func TestClientResendInflightMessagesUnsentThenRedelivered(t *testing.T) {
+	first := packets.TPacketData[packets.Publish].Get(packets.TPublishQos1)
+	redelivery := packets.TPacketData[packets.Publish].Get(packets.TPublishQos1Dup)
+	cl, r, _ := newTestClient()
+
+	pk := *first.Packet
+	pk.Unsent = true // queued while the session was offline, never written
+	cl.State.Inflight.Set(pk)
+
+	// [MQTT-3.3.1-3] the first transmission of the packet is not a re-delivery.
+	go func() { require.NoError(t, cl.ResendInflightMessages(true)) }()
+	buf := make([]byte, len(first.RawBytes))
+	_, err := io.ReadFull(r, buf)
+	require.NoError(t, err)
+	require.Equal(t, first.RawBytes, buf)
+
+	// Any later transmission is a re-delivery [MQTT-3.3.1-1].
+	time.Sleep(10 * time.Millisecond)
+	stored, ok := cl.State.Inflight.Get(pk.PacketID)
+	require.True(t, ok)
+	require.False(t, stored.Unsent)
+
+	go func() { require.NoError(t, cl.ResendInflightMessages(true)) }()
+	buf = make([]byte, len(redelivery.RawBytes))
+	_, err = io.ReadFull(r, buf)
+	require.NoError(t, err)
+	require.Equal(t, redelivery.RawBytes, buf)
+}

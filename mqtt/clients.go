@@ -334,7 +334,8 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 	}
 
 	for _, tk := range cl.State.Inflight.GetAll(false) {
-		if tk.FixedHeader.Type == packets.Publish {
+		unsent := tk.Unsent
+		if tk.FixedHeader.Type == packets.Publish && !unsent {
 			tk.FixedHeader.Dup = true // [MQTT-3.3.1-1] [MQTT-3.3.1-3]
 		}
 
@@ -342,6 +343,10 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 		err := cl.WritePacket(tk)
 		if err != nil {
 			return err
+		}
+
+		if unsent {
+			cl.State.Inflight.MarkSent(tk.PacketID) // any further delivery of this packet is a re-delivery
 		}
 
 		if tk.FixedHeader.Type == packets.Puback || tk.FixedHeader.Type == packets.Pubcomp {

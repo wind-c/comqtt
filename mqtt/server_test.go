@@ -2264,6 +2264,26 @@ func TestPublishToClientNoConn(t *testing.T) {
 	require.ErrorIs(t, err, packets.CodeDisconnect)
 }
 
+func TestPublishToClientNoConnMarksInflightUnsent(t *testing.T) {
+	s := newServer()
+	cl, _, _ := newTestClient()
+	cl.Net.Conn = nil
+
+	_, err := s.publishToClient(cl, packets.Subscription{Filter: "a/b/c", Qos: 1}, *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).Packet)
+	require.ErrorIs(t, err, packets.CodeDisconnect)
+
+	queued, ok := cl.State.Inflight.Get(1)
+	require.True(t, ok)
+	require.True(t, queued.Unsent)
+
+	online, _, _ := newTestClient()
+	_, err = s.publishToClient(online, packets.Subscription{Filter: "a/b/c", Qos: 1}, *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).Packet)
+	require.NoError(t, err)
+	sent, ok := online.State.Inflight.Get(1)
+	require.True(t, ok)
+	require.False(t, sent.Unsent)
+}
+
 func TestProcessPublishWithTopicAlias(t *testing.T) {
 	s := newServer()
 	cl, r, w := newTestClient()

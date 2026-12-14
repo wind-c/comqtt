@@ -138,6 +138,7 @@ type Packet struct {
 	ReasonCode      byte          // reason code for a packet response (acks, etc)
 	ReservedBit     byte          // reserved, do not use (except in testing)
 	Ignore          bool          // if true, do not perform any message forwarding operations
+	Unsent          bool          // if true, the packet was queued for an offline session and has not been written yet
 }
 
 // Mods specifies certain values required for certain mqtt v5 compliance within packet encoding/decoding.

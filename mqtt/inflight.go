@@ -39,6 +39,17 @@ func (i *Inflight) Set(m packets.Packet) bool {
 	return !ok
 }
 
+// MarkSent clears the Unsent flag of an inflight packet, if it is still inflight.
+func (i *Inflight) MarkSent(id uint16) {
+	i.Lock()
+	defer i.Unlock()
+
+	if m, ok := i.internal[id]; ok && m.Unsent {
+		m.Unsent = false
+		i.internal[id] = m
+	}
+}
+
 // Get returns an inflight packet by packet id.
 func (i *Inflight) Get(id uint16) (packets.Packet, bool) {
 	i.RLock()
