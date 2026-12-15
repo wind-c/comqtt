@@ -5,6 +5,7 @@
 package mqtt
 
 import (
+	"bytes"
 	"encoding/binary"
 	"io"
 	"sync"
@@ -457,6 +458,9 @@ func TestWillPropertiesPreserved(t *testing.T) {
 		},
 	}
 	cl.ParseConnect("tcp", pk)
+	// CorrelationData must be copied so later reuse of the input buffer cannot
+	// alter the Will.
+	pk.Connect.WillProperties.CorrelationData[0] = 'X'
 	require.Equal(t, "application/json", cl.Properties.Will.ContentType)
 	require.Equal(t, "reply/t", cl.Properties.Will.ResponseTopic)
 	require.Equal(t, []byte("c1"), cl.Properties.Will.CorrelationData)
@@ -505,4 +509,97 @@ func TestQos1PubackReasonCodeSuccessWithProperties(t *testing.T) {
 	require.Equal(t, packets.CodeSuccess.Code, buf[4])
 	ack := packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Puback}, ReasonCode: buf[4]}
 	require.True(t, ack.ReasonCodeValid())
+}
+
+// #215 end-to-end retained path: the PUBLISH returned on SUBSCRIBE must carry
+// the Subscription Identifier decoded from the raw subscription.
+func TestPublishRetainedToClientWithSubscriptionIdentifier(t *testing.T) {
+	s := newServer()
+	cl, r, w := newTestClient()
+	cl.Properties.ProtocolVersion = 5
+	s.Clients.Add(cl)
+
+	sub := packets.Subscription{Filter: "a/b/c", Identifier: 7}
+	subbed, count := s.Topics.Subscribe(cl.ID, sub)
+	require.True(t, subbed)
+	require.Equal(t, 1, count)
+
+	retained := s.Topics.RetainMessage(*packets.TPacketData[packets.Publish].Get(packets.TPublishRetainMqtt5).Packet)
+	require.Equal(t, int64(1), retained)
+
+	go func() {
+		s.publishRetainedToClient(cl, sub, false)
+		time.Sleep(time.Millisecond)
+		_ = w.Close()
+	}()
+
+	buf, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.NotEmpty(t, buf)
+
+	fh := packets.FixedHeader{}
+	require.NoError(t, fh.Decode(buf[0]))
+	remaining, headerBytes, err := packets.DecodeLength(bytes.NewReader(buf[1:]))
+	require.NoError(t, err)
+	fh.Remaining = remaining
+	out := packets.Packet{ProtocolVersion: 5, FixedHeader: fh}
+	require.NoError(t, out.PublishDecode(buf[1+headerBytes:]))
+	require.Equal(t, []int{7}, out.Properties.SubscriptionIdentifier)
+}
+
+// #216 end-to-end: retained Will properties survive immediate and delayed
+// delivery, including the clone of binary Correlation Data.
+func TestSendLWTPropertiesRetained(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		delay uint32
+	}{
+		{name: "immediate"},
+		{name: "delayed", delay: 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newServer()
+			defer s.stopTickers()
+			cl, conn, _ := newTestClient()
+			defer conn.Close()
+			defer cl.Stop(nil)
+
+			props := packets.Properties{
+				ContentType:       "application/json",
+				ResponseTopic:     "reply/will",
+				CorrelationData:   []byte{0x00, 0xff, 0x7f},
+				User:              []packets.UserProperty{{Key: "key", Val: "value"}},
+				WillDelayInterval: tt.delay,
+			}
+			cl.ParseConnect("tcp1", packets.Packet{
+				ProtocolVersion: 5,
+				Connect: packets.ConnectParams{
+					ClientIdentifier: "will-sender",
+					WillFlag:         true,
+					WillRetain:       true,
+					WillTopic:        "will/properties",
+					WillPayload:      []byte("{}"),
+					WillProperties:   props,
+				},
+			})
+			s.Clients.Add(cl)
+
+			props.CorrelationData[0] = 0xff
+			s.sendLWT(cl)
+			if tt.delay > 0 {
+				pending, ok := s.loop.willDelayed.Get(cl.ID)
+				require.True(t, ok)
+				require.Empty(t, s.Topics.Messages("will/properties"))
+				s.sendDelayedLWT(pending.Expiry + 1)
+			}
+
+			retained := s.Topics.Messages("will/properties")
+			require.Len(t, retained, 1)
+			require.Equal(t, []byte("{}"), retained[0].Payload)
+			require.Equal(t, props.ContentType, retained[0].Properties.ContentType)
+			require.Equal(t, props.ResponseTopic, retained[0].Properties.ResponseTopic)
+			require.Equal(t, []byte{0x00, 0xff, 0x7f}, retained[0].Properties.CorrelationData)
+			require.Equal(t, props.User, retained[0].Properties.User)
+		})
+	}
 }

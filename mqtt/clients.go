@@ -164,12 +164,12 @@ type Will struct {
 	WillDelayInterval     uint32                 // -
 	Qos                   byte                   // -
 	Retain                bool                   // -
-	PayloadFormat         byte                   // -
-	PayloadFormatFlag     bool                   // -
-	MessageExpiryInterval uint32                 // -
-	ContentType           string                 // -
-	ResponseTopic         string                 // -
-	CorrelationData       []byte                 // -
+	PayloadFormat         byte                   `json:"payloadFormat,omitempty"`
+	PayloadFormatFlag     bool                   `json:"payloadFormatFlag,omitempty"`
+	MessageExpiryInterval uint32                 `json:"messageExpiryInterval,omitempty"`
+	ContentType           string                 `json:"contentType,omitempty"`
+	ResponseTopic         string                 `json:"responseTopic,omitempty"`
+	CorrelationData       []byte                 `json:"correlationData,omitempty"`
 }
 
 // ClientState tracks the state of the client.
@@ -286,7 +286,7 @@ func (cl *Client) ParseConnect(lid string, pk packets.Packet) {
 			MessageExpiryInterval: pk.Connect.WillProperties.MessageExpiryInterval,
 			ContentType:           pk.Connect.WillProperties.ContentType,
 			ResponseTopic:         pk.Connect.WillProperties.ResponseTopic,
-			CorrelationData:       pk.Connect.WillProperties.CorrelationData,
+			CorrelationData:       bytes.Clone(pk.Connect.WillProperties.CorrelationData),
 		}
 		if pk.Properties.SessionExpiryIntervalFlag &&
 			pk.Properties.SessionExpiryInterval < pk.Connect.WillProperties.WillDelayInterval {
