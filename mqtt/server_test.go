@@ -3331,6 +3331,61 @@ func TestServerSendLWTRetain(t *testing.T) {
 	require.Equal(t, packets.TPacketData[packets.Publish].Get(packets.TPublishBasic).RawBytes, <-receiverBuf)
 }
 
+func TestServerSendLWTProperties(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		delay uint32
+	}{
+		{name: "immediate"},
+		{name: "delayed", delay: 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newServer()
+			defer s.stopTickers()
+			cl, conn, _ := newTestClient()
+			defer conn.Close()
+			defer cl.Stop(nil)
+
+			props := packets.Properties{
+				ContentType:       "application/json",
+				ResponseTopic:     "reply/will",
+				CorrelationData:   []byte{0x00, 0xff, 0x7f},
+				User:              []packets.UserProperty{{Key: "key", Val: "value"}},
+				WillDelayInterval: tt.delay,
+			}
+			cl.ParseConnect("tcp1", packets.Packet{
+				ProtocolVersion: 5,
+				Connect: packets.ConnectParams{
+					ClientIdentifier: "will-sender",
+					WillFlag:         true,
+					WillRetain:       true,
+					WillTopic:        "will/properties",
+					WillPayload:      []byte("{}"),
+					WillProperties:   props,
+				},
+			})
+			s.Clients.Add(cl)
+
+			props.CorrelationData[0] = 0xff
+			s.sendLWT(cl)
+			if tt.delay > 0 {
+				pending, ok := s.loop.willDelayed.Get(cl.ID)
+				require.True(t, ok)
+				require.Empty(t, s.Topics.Messages("will/properties"))
+				s.sendDelayedLWT(pending.Expiry + 1)
+			}
+
+			retained := s.Topics.Messages("will/properties")
+			require.Len(t, retained, 1)
+			require.Equal(t, []byte("{}"), retained[0].Payload)
+			require.Equal(t, props.ContentType, retained[0].Properties.ContentType)
+			require.Equal(t, props.ResponseTopic, retained[0].Properties.ResponseTopic)
+			require.Equal(t, []byte{0x00, 0xff, 0x7f}, retained[0].Properties.CorrelationData)
+			require.Equal(t, props.User, retained[0].Properties.User)
+		})
+	}
+}
+
 func TestServerSendLWTDelayed(t *testing.T) {
 	s := newServer()
 	cl1, _, _ := newTestClient()

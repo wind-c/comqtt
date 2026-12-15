@@ -1749,7 +1749,10 @@ func (s *Server) sendLWT(cl *Client) {
 		TopicName: modifiedLWT.TopicName,
 		Payload:   modifiedLWT.Payload,
 		Properties: packets.Properties{
-			User: modifiedLWT.User,
+			User:            modifiedLWT.User,
+			ContentType:     modifiedLWT.ContentType,
+			ResponseTopic:   modifiedLWT.ResponseTopic,
+			CorrelationData: modifiedLWT.CorrelationData,
 		},
 		Origin:  cl.ID,
 		Created: time.Now().Unix(),

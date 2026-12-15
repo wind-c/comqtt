@@ -62,6 +62,9 @@ type ClientWill struct {
 	WillDelayInterval uint32                 `json:"willDelayInterval,omitempty"`
 	Qos               byte                   `json:"qos,omitempty"`
 	Retain            bool                   `json:"retain,omitempty"`
+	ContentType       string                 `json:"contentType,omitempty"`
+	ResponseTopic     string                 `json:"responseTopic,omitempty"`
+	CorrelationData   []byte                 `json:"correlationData,omitempty"`
 }
 
 // MarshalBinary encodes the values into a json string.
