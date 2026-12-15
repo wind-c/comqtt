@@ -157,13 +157,19 @@ type ClientProperties struct {
 
 // Will contains the last will and testament details for a client connection.
 type Will struct {
-	Payload           []byte                 // -
-	User              []packets.UserProperty // -
-	TopicName         string                 // -
-	Flag              uint32                 // 0,1
-	WillDelayInterval uint32                 // -
-	Qos               byte                   // -
-	Retain            bool                   // -
+	Payload               []byte                 // -
+	User                  []packets.UserProperty // -
+	TopicName             string                 // -
+	Flag                  uint32                 // 0,1
+	WillDelayInterval     uint32                 // -
+	Qos                   byte                   // -
+	Retain                bool                   // -
+	PayloadFormat         byte                   // -
+	PayloadFormatFlag     bool                   // -
+	MessageExpiryInterval uint32                 // -
+	ContentType           string                 // -
+	ResponseTopic         string                 // -
+	CorrelationData       []byte                 // -
 }
 
 // ClientState tracks the state of the client.
@@ -237,6 +243,8 @@ func (cl *Client) WriteLoop() {
 					cl.Stop(err)
 					return
 				}
+			} else if pk.FixedHeader.Type == packets.Publish {
+				cl.State.Inflight.MarkPublishSent(pk.PacketID)
 			}
 			atomic.AddInt32(&cl.State.outboundQty, -1)
 		case <-cl.State.open.Done():
@@ -267,12 +275,18 @@ func (cl *Client) ParseConnect(lid string, pk packets.Packet) {
 
 	if pk.Connect.WillFlag {
 		cl.Properties.Will = Will{
-			Qos:               pk.Connect.WillQos,
-			Retain:            pk.Connect.WillRetain,
-			Payload:           pk.Connect.WillPayload,
-			TopicName:         pk.Connect.WillTopic,
-			WillDelayInterval: pk.Connect.WillProperties.WillDelayInterval,
-			User:              pk.Connect.WillProperties.User,
+			Qos:                   pk.Connect.WillQos,
+			Retain:                pk.Connect.WillRetain,
+			Payload:               pk.Connect.WillPayload,
+			TopicName:             pk.Connect.WillTopic,
+			WillDelayInterval:     pk.Connect.WillProperties.WillDelayInterval,
+			User:                  pk.Connect.WillProperties.User,
+			PayloadFormat:         pk.Connect.WillProperties.PayloadFormat,
+			PayloadFormatFlag:     pk.Connect.WillProperties.PayloadFormatFlag,
+			MessageExpiryInterval: pk.Connect.WillProperties.MessageExpiryInterval,
+			ContentType:           pk.Connect.WillProperties.ContentType,
+			ResponseTopic:         pk.Connect.WillProperties.ResponseTopic,
+			CorrelationData:       pk.Connect.WillProperties.CorrelationData,
 		}
 		if pk.Properties.SessionExpiryIntervalFlag &&
 			pk.Properties.SessionExpiryInterval < pk.Connect.WillProperties.WillDelayInterval {
@@ -335,13 +349,30 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 
 	for _, tk := range cl.State.Inflight.GetAll(false) {
 		if tk.FixedHeader.Type == packets.Publish {
-			tk.FixedHeader.Dup = true // [MQTT-3.3.1-1] [MQTT-3.3.1-3]
+			// [MQTT-3.3.1-1] DUP=1 only for packets transmitted before.
+			tk.FixedHeader.Dup = !cl.State.Inflight.IsUnsent(tk.PacketID)
+			if atomic.LoadInt32(&cl.State.Inflight.maximumSendQuota) > 0 &&
+				atomic.LoadInt32(&cl.State.Inflight.sendQuota) <= 0 {
+				// No receive quota available: leave the packet queued so the
+				// normal drain path sends it once an acknowledgement frees a slot.
+				if tk.Expiry >= 0 {
+					tk.Expiry = -1
+					cl.State.Inflight.Set(tk)
+				}
+				cl.ops.hooks.OnQosPublish(cl, tk, tk.Created, 0)
+				continue
+			}
 		}
 
 		cl.ops.hooks.OnQosPublish(cl, tk, tk.Created, 0)
 		err := cl.WritePacket(tk)
 		if err != nil {
 			return err
+		}
+
+		if tk.FixedHeader.Type == packets.Publish {
+			cl.State.Inflight.MarkPublishSent(tk.PacketID) // [MQTT-3.3.1-1] [MQTT-3.3.1-3]
+			cl.State.Inflight.DecreaseSendQuota()
 		}
 
 		if tk.FixedHeader.Type == packets.Puback || tk.FixedHeader.Type == packets.Pubcomp {
@@ -359,6 +390,28 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 func (cl *Client) ClearInflights(now, maximumExpiry int64) []uint16 {
 	deleted := []uint16{}
 	for _, tk := range cl.State.Inflight.GetAll(false) {
+		if (tk.Expiry > 0 && tk.Expiry < now) || tk.Created+maximumExpiry < now {
+			if ok := cl.State.Inflight.Delete(tk.PacketID); ok {
+				cl.ops.hooks.OnQosDropped(cl, tk)
+				atomic.AddInt64(&cl.ops.info.Inflight, -1)
+				deleted = append(deleted, tk.PacketID)
+			}
+		}
+	}
+
+	return deleted
+}
+
+// ClearExpiredInflights deletes expired in-flight messages, except PUBLISH
+// packets that have already been sent: once onward delivery has started, the
+// QoS handshake must be allowed to complete rather than being dropped by
+// message expiry ([MQTT-3.3.2-5]).
+func (cl *Client) ClearExpiredInflights(now, maximumExpiry int64) []uint16 {
+	deleted := []uint16{}
+	for _, tk := range cl.State.Inflight.GetAll(false) {
+		if tk.FixedHeader.Type == packets.Publish && !cl.State.Inflight.IsUnsent(tk.PacketID) {
+			continue
+		}
 		if (tk.Expiry > 0 && tk.Expiry < now) || tk.Created+maximumExpiry < now {
 			if ok := cl.State.Inflight.Delete(tk.PacketID); ok {
 				cl.ops.hooks.OnQosDropped(cl, tk)

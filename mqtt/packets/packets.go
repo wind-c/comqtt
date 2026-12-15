@@ -574,7 +574,7 @@ func (pk *Packet) DisconnectEncode(buf *bytes.Buffer) error {
 
 // DisconnectDecode decodes a Disconnect packet.
 func (pk *Packet) DisconnectDecode(buf []byte) error {
-	if pk.ProtocolVersion == 5 && pk.FixedHeader.Remaining > 1 {
+	if pk.ProtocolVersion == 5 && pk.FixedHeader.Remaining > 0 {
 		var err error
 		var offset int
 		pk.ReasonCode, offset, err = decodeByte(buf, offset)
@@ -845,6 +845,38 @@ func (pk *Packet) ReasonCodeValid() bool {
 			ErrNotAuthorized.Code,
 			ErrTopicFilterInvalid.Code,
 			ErrPacketIdentifierInUse.Code,
+		}, []byte{pk.ReasonCode})
+	case Disconnect:
+		return bytes.Contains([]byte{
+			CodeSuccess.Code,
+			CodeDisconnectWillMessage.Code,
+			ErrUnspecifiedError.Code,
+			ErrMalformedPacket.Code,
+			ErrProtocolViolation.Code,
+			ErrImplementationSpecificError.Code,
+			ErrNotAuthorized.Code,
+			ErrServerBusy.Code,
+			ErrServerShuttingDown.Code,
+			ErrKeepAliveTimeout.Code,
+			ErrSessionTakenOver.Code,
+			ErrTopicFilterInvalid.Code,
+			ErrTopicNameInvalid.Code,
+			ErrReceiveMaximum.Code,
+			ErrTopicAliasInvalid.Code,
+			ErrPacketTooLarge.Code,
+			ErrMessageRateTooHigh.Code,
+			ErrQuotaExceeded.Code,
+			ErrAdministrativeAction.Code,
+			ErrPayloadFormatInvalid.Code,
+			ErrRetainNotSupported.Code,
+			ErrQosNotSupported.Code,
+			ErrUseAnotherServer.Code,
+			ErrServerMoved.Code,
+			ErrSharedSubscriptionsNotSupported.Code,
+			ErrConnectionRateExceeded.Code,
+			ErrMaxConnectTime.Code,
+			ErrSubscriptionIdentifiersNotSupported.Code,
+			ErrWildcardSubscriptionsNotSupported.Code,
 		}, []byte{pk.ReasonCode})
 	}
 
