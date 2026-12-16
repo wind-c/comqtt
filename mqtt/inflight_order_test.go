@@ -137,6 +137,7 @@ func TestResendInflightMessagesPreservesOrder(t *testing.T) {
 				Created:     now,
 			})
 		}
+		cl.State.Inflight.ResetSendQuota(6)
 
 		// the broker writes to the other end of an unbuffered pipe, so drain
 		// it while the resend runs

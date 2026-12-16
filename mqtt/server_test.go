@@ -492,15 +492,16 @@ func TestEstablishConnectionReadError(t *testing.T) {
 	require.ErrorIs(t, retrievedCl.StopCause(), packets.ErrProtocolViolationSecondConnect) // true error is disconnect
 
 	ret := <-recv
-	// CONNACK now includes AuthenticationMethod (echoed from connect)
+	// CONNACK now includes AuthenticationMethod (echoed from connect) and Topic Alias Maximum
 	connack := []byte{
-		packets.Connack << 4, 11, // fixed header (remaining=11): session+reason+props_len+auth_method_prop
+		packets.Connack << 4, 14, // fixed header (remaining=14): session+reason+props_len+props
 		0x00,                   // session present = false
 		packets.CodeSuccess.Code, // reason code
-		0x08,                   // properties length (8 bytes)
+		0x0b,                   // properties length (11 bytes)
 		0x15,                   // AuthenticationMethod property ID
 		0x00, 0x05,             // UTF-8 string length
 		'S', 'H', 'A', '-', '1',
+		0x22, 0xff, 0xff, // Topic Alias Maximum (65535)
 	}
 	disconnect := packets.TPacketData[packets.Disconnect].Get(packets.TDisconnectSecondConnect).RawBytes
 	require.Equal(t, append(connack, disconnect...), ret)
@@ -1460,6 +1461,7 @@ func TestServerProcessPacketAndNextImmediate(t *testing.T) {
 	next := *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).Packet
 	next.Expiry = -1
 	cl.State.Inflight.Set(next)
+	cl.State.Inflight.MarkUnsent(next.PacketID)
 	atomic.StoreInt64(&s.Info.Inflight, 1)
 	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.Inflight))
 	require.Equal(t, int32(5), cl.State.Inflight.sendQuota)
@@ -1473,8 +1475,11 @@ func TestServerProcessPacketAndNextImmediate(t *testing.T) {
 	buf, err := io.ReadAll(r)
 	require.NoError(t, err)
 	require.Equal(t, packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).RawBytes, buf)
-	require.Equal(t, int64(0), atomic.LoadInt64(&s.Info.Inflight))
+	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.Inflight))
 	require.Equal(t, int32(4), cl.State.Inflight.sendQuota)
+	// The dequeued PUBLISH stays in-flight until it is acknowledged.
+	_, ok := cl.State.Inflight.Get(next.PacketID)
+	require.True(t, ok)
 }
 
 func TestServerProcessPublishAckFailure(t *testing.T) {

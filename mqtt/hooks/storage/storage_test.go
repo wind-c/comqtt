@@ -128,6 +128,23 @@ func TestClientUnmarshalBinary(t *testing.T) {
 	require.Equal(t, clientStruct, d)
 }
 
+func TestClientWillPropertiesRoundTrip(t *testing.T) {
+	want := clientStruct
+	want.Will.ContentType = "application/json"
+	want.Will.ResponseTopic = "reply/will"
+	want.Will.CorrelationData = []byte{0x00, 0xff, 0x7f}
+	want.Will.PayloadFormat = 1
+	want.Will.PayloadFormatFlag = true
+	want.Will.MessageExpiryInterval = 30
+
+	data, err := want.MarshalBinary()
+	require.NoError(t, err)
+
+	var got Client
+	require.NoError(t, got.UnmarshalBinary(data))
+	require.Equal(t, want, got)
+}
+
 func TestClientUnmarshalBinaryEmpty(t *testing.T) {
 	d := Client{}
 	err := d.UnmarshalBinary([]byte{})

@@ -16,6 +16,7 @@ import (
 type Inflight struct {
 	sync.RWMutex
 	internal            map[uint16]packets.Packet // internal contains the inflight packets
+	unsent              map[uint16]struct{}       // PUBLISH packets not yet transmitted to the client
 	receiveQuota        int32                     // remaining inbound qos quota for flow control
 	sendQuota           int32                     // remaining outbound qos quota for flow control
 	maximumReceiveQuota int32                     // maximum allowed receive quota
@@ -26,6 +27,7 @@ type Inflight struct {
 func NewInflights() *Inflight {
 	return &Inflight{
 		internal: map[uint16]packets.Packet{},
+		unsent:   map[uint16]struct{}{},
 	}
 }
 
@@ -36,6 +38,9 @@ func (i *Inflight) Set(m packets.Packet) bool {
 
 	_, ok := i.internal[m.PacketID]
 	i.internal[m.PacketID] = m
+	if m.FixedHeader.Type != packets.Publish {
+		delete(i.unsent, m.PacketID)
+	}
 	return !ok
 }
 
@@ -69,6 +74,11 @@ func (i *Inflight) Clone() *Inflight {
 	defer i.RUnlock()
 	for k, v := range i.internal {
 		c.internal[k] = v
+	}
+	for id := range i.unsent {
+		if _, ok := c.internal[id]; ok {
+			c.unsent[id] = struct{}{}
+		}
 	}
 	return c
 }
@@ -118,6 +128,46 @@ func (i *Inflight) NextImmediate() (packets.Packet, bool) {
 	return packets.Packet{}, false
 }
 
+// MarkUnsent records that an in-flight PUBLISH has not been transmitted yet.
+func (i *Inflight) MarkUnsent(id uint16) {
+	i.Lock()
+	defer i.Unlock()
+
+	if m, ok := i.internal[id]; ok && m.FixedHeader.Type == packets.Publish {
+		if i.unsent == nil {
+			i.unsent = map[uint16]struct{}{}
+		}
+		i.unsent[id] = struct{}{}
+	}
+}
+
+// IsUnsent reports whether the in-flight PUBLISH has not been transmitted yet.
+func (i *Inflight) IsUnsent(id uint16) bool {
+	i.RLock()
+	defer i.RUnlock()
+
+	_, ok := i.unsent[id]
+	return ok
+}
+
+// MarkPublishSent records that an in-flight PUBLISH has been transmitted at
+// least once and clears any pending-quota (-1) marker. The packet remains
+// in-flight until its QoS handshake completes.
+func (i *Inflight) MarkPublishSent(id uint16) {
+	i.Lock()
+	defer i.Unlock()
+
+	m, ok := i.internal[id]
+	if !ok || m.FixedHeader.Type != packets.Publish {
+		return
+	}
+	delete(i.unsent, id)
+	if m.Expiry < 0 {
+		m.Expiry = 0
+		i.internal[id] = m
+	}
+}
+
 // Delete removes an in-flight message from the map. Returns true if the message existed.
 func (i *Inflight) Delete(id uint16) bool {
 	i.Lock()
@@ -125,6 +175,7 @@ func (i *Inflight) Delete(id uint16) bool {
 
 	_, ok := i.internal[id]
 	delete(i.internal, id)
+	delete(i.unsent, id)
 
 	return ok
 }

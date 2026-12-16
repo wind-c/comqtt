@@ -595,7 +595,6 @@ func (s *Server) inheritClientSession(pk packets.Packet, cl *Client) bool {
 				s.hooks.OnSubscribed(existing, packets.Packet{Filters: []packets.Subscription{sub}}, []byte{sub.Qos}, []int{count})
 			}
 			cl.State.Subscriptions.Add(sub.Filter, sub)
-			s.publishRetainedToClient(cl, sub, !isNew)
 		}
 
 		// Clean the state of the existing client to prevent sequential take-overs
@@ -673,6 +672,8 @@ func (s *Server) SendConnack(cl *Client, reason packets.Code, present bool, prop
 		properties.MaximumQos = s.Options.Capabilities.MaximumQos // [MQTT-3.2.2-9]
 		properties.MaximumQosFlag = true
 	}
+
+	properties.TopicAliasMaximum = s.Options.Capabilities.TopicAliasMaximum // 3.2.2.3.8 Topic Alias Maximum
 
 	if cl.Properties.Props.AssignedClientID != "" {
 		properties.AssignedClientID = cl.Properties.Props.AssignedClientID // [MQTT-3.1.3-7] [MQTT-3.2.2-16]
@@ -773,8 +774,16 @@ func (s *Server) processPacket(cl *Client, pk packets.Packet) error {
 	if cl.State.Inflight.Len() > 0 && atomic.LoadInt32(&cl.State.Inflight.sendQuota) > 0 {
 		next, ok := cl.State.Inflight.NextImmediate()
 		if ok {
+			if next.FixedHeader.Type == packets.Publish {
+				next.FixedHeader.Dup = !cl.State.Inflight.IsUnsent(next.PacketID)
+			}
 			_ = cl.WritePacket(next)
-			if ok := cl.State.Inflight.Delete(next.PacketID); ok {
+			if next.FixedHeader.Type == packets.Publish {
+				// Keep the packet in-flight until its QoS handshake completes;
+				// deleting it here would make the following PUBREC/PUBACK look
+				// like an unknown packet identifier.
+				cl.State.Inflight.MarkPublishSent(next.PacketID)
+			} else if ok := cl.State.Inflight.Delete(next.PacketID); ok {
 				atomic.AddInt64(&s.Info.Inflight, -1)
 			}
 			cl.State.Inflight.DecreaseSendQuota()
@@ -998,7 +1007,7 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 	}
 
 	cl.State.Inflight.DecreaseReceiveQuota()
-	ack := s.buildAck(pk.PacketID, packets.Puback, 0, pk.Properties, packets.QosCodes[pk.FixedHeader.Qos]) // [MQTT-4.3.2-4]
+	ack := s.buildAck(pk.PacketID, packets.Puback, 0, pk.Properties, packets.CodeSuccess) // [MQTT-4.3.2-4] [MQTT-3.4.2-1]
 	if pk.FixedHeader.Qos == 2 {
 		ack = s.buildAck(pk.PacketID, packets.Pubrec, 0, pk.Properties, packets.CodeSuccess) // [MQTT-3.3.4-1] [MQTT-4.3.3-8]
 	}
@@ -1045,9 +1054,22 @@ func (s *Server) retainMessage(cl *Client, pk packets.Packet) {
 	}
 
 	out := pk.Copy(false)
+	s.setPacketExpiry(&out)
 	r := s.Topics.RetainMessage(out)
 	s.hooks.OnRetainMessage(cl, pk, r)
 	atomic.StoreInt64(&s.Info.Retained, int64(s.Topics.Retained.Len()))
+}
+
+// setPacketExpiry sets a packet's expiry deadline from its creation time and
+// Message Expiry Interval (falling back to the server maximum).
+func (s *Server) setPacketExpiry(pk *packets.Packet) {
+	if pk.Created == 0 {
+		pk.Created = time.Now().Unix()
+	}
+	pk.Expiry = pk.Created + s.Options.Capabilities.MaximumMessageExpiryInterval
+	if pk.Properties.MessageExpiryInterval > 0 {
+		pk.Expiry = pk.Created + int64(pk.Properties.MessageExpiryInterval)
+	}
 }
 
 // PublishToSubscribers publishes a publish packet to all subscribers with matching topic filters.
@@ -1136,6 +1158,8 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 			out.Properties.SubscriptionIdentifier = append(out.Properties.SubscriptionIdentifier, id) // [MQTT-3.3.4-4] ![MQTT-3.3.4-5]
 		}
 		sort.Ints(out.Properties.SubscriptionIdentifier)
+	} else if sub.Identifier > 0 {
+		out.Properties.SubscriptionIdentifier = []int{sub.Identifier}
 	}
 
 	if out.FixedHeader.Qos > sub.Qos {
@@ -1169,6 +1193,7 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		sentQuota := atomic.LoadInt32(&cl.State.Inflight.sendQuota)
 
 		if ok := cl.State.Inflight.Set(out); ok { // [MQTT-4.3.2-3] [MQTT-4.3.3-3]
+			cl.State.Inflight.MarkUnsent(out.PacketID)
 			atomic.AddInt64(&s.Info.Inflight, 1)
 			s.hooks.OnQosPublish(cl, out, out.Created, 0)
 			cl.State.Inflight.DecreaseSendQuota()
@@ -1611,6 +1636,9 @@ func (s *Server) processAuth(cl *Client, pk packets.Packet) error {
 
 // processDisconnect processes a Disconnect packet.
 func (s *Server) processDisconnect(cl *Client, pk packets.Packet) error {
+	if !pk.ReasonCodeValid() { // [MQTT-3.14.2-1]
+		return packets.ErrProtocolViolation
+	}
 	if pk.Properties.SessionExpiryIntervalFlag {
 		if pk.Properties.SessionExpiryInterval > 0 && cl.Properties.Props.SessionExpiryInterval == 0 {
 			return packets.ErrProtocolViolationZeroNonZeroExpiry
@@ -1621,7 +1649,11 @@ func (s *Server) processDisconnect(cl *Client, pk packets.Packet) error {
 	}
 
 	s.loop.willDelayed.Delete(cl.ID) // [MQTT-3.1.3-9] [MQTT-3.1.2-8]
-	cl.Stop(packets.CodeDisconnect)  // [MQTT-3.14.4-2]
+	// [MQTT-3.1.2-8] Any DISCONNECT other than 0x00 publishes the Will Message.
+	if cl.Properties.ProtocolVersion == 5 && pk.ReasonCode != packets.CodeSuccess.Code {
+		s.sendLWT(cl)
+	}
+	cl.Stop(packets.CodeDisconnect) // [MQTT-3.14.4-2]
 
 	return nil
 }
@@ -1749,7 +1781,13 @@ func (s *Server) sendLWT(cl *Client) {
 		TopicName: modifiedLWT.TopicName,
 		Payload:   modifiedLWT.Payload,
 		Properties: packets.Properties{
-			User: modifiedLWT.User,
+			PayloadFormat:         modifiedLWT.PayloadFormat,
+			PayloadFormatFlag:     modifiedLWT.PayloadFormatFlag,
+			MessageExpiryInterval: modifiedLWT.MessageExpiryInterval,
+			ContentType:           modifiedLWT.ContentType,
+			ResponseTopic:         modifiedLWT.ResponseTopic,
+			CorrelationData:       modifiedLWT.CorrelationData,
+			User:                  modifiedLWT.User,
 		},
 		Origin:  cl.ID,
 		Created: time.Now().Unix(),
@@ -1900,7 +1938,9 @@ func (s *Server) loadInflight(v []storage.Message) {
 // loadRetained restores retained messages from the datastore.
 func (s *Server) loadRetained(v []storage.Message) {
 	for _, msg := range v {
-		s.Topics.RetainMessage(msg.ToPacket())
+		pk := msg.ToPacket()
+		s.setPacketExpiry(&pk)
+		s.Topics.RetainMessage(pk)
 	}
 }
 
@@ -1919,10 +1959,21 @@ func (s *Server) clearExpiredClients(dt int64) {
 		}
 
 		if disconnected+int64(expire) < dt {
+			// Serialize with attachClient so a reconnect for the same client id
+			// cannot interleave with discarding the expired session state.
+			unlock := s.establishMu.lock(id)
+			cur, ok := s.Clients.Get(id)
+			if !ok || cur != client || atomic.LoadInt64(&client.State.disconnected) == 0 {
+				unlock()
+				continue
+			}
+			// [MQTT-4.1.0-2] discarding the Session State includes removing its
+			// subscriptions and in-flight messages, not just the client record.
+			s.UnsubscribeClient(client)
+			client.ClearInflights(math.MaxInt64, 0)
+			s.Clients.CompareAndDelete(id, client)
 			s.hooks.OnClientExpired(client)
-			// A client may have reconnected since the snapshot; only delete
-			// if the map still holds this exact (disconnected) client.
-			s.Clients.CompareAndDelete(id, client) // [MQTT-4.1.0-2]
+			unlock()
 		}
 	}
 }
@@ -1940,7 +1991,7 @@ func (s *Server) clearExpiredRetainedMessages(now int64) {
 // clearExpiredInflights deletes any inflight messages which have expired.
 func (s *Server) clearExpiredInflights(now int64) {
 	for _, client := range s.Clients.GetAll() {
-		if deleted := client.ClearInflights(now, s.Options.Capabilities.MaximumMessageExpiryInterval); len(deleted) > 0 {
+		if deleted := client.ClearExpiredInflights(now, s.Options.Capabilities.MaximumMessageExpiryInterval); len(deleted) > 0 {
 			for _, id := range deleted {
 				s.hooks.OnQosDropped(client, packets.Packet{PacketID: id})
 			}

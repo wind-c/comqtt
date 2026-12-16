@@ -1103,22 +1103,24 @@ var TPacketData = map[byte]TPacketCases{
 			Desc:    "accepted, no session, adjusted expiry interval mqtt5",
 			Primary: true,
 			RawBytes: []byte{
-				Connack << 4, 8, // fixed header
+				Connack << 4, 11, // fixed header
 				0, // Session present
 				CodeSuccess.Code,
-				5,                // length
+				8,                // length
 				17, 0, 0, 0, 120, // Session Expiry Interval (17)
+				34, 255, 255, // Topic Alias Maximum (34)
 			},
 			Packet: &Packet{
 				ProtocolVersion: 5,
 				FixedHeader: FixedHeader{
 					Type:      Connack,
-					Remaining: 8,
+					Remaining: 11,
 				},
 				ReasonCode: CodeSuccess.Code,
 				Properties: Properties{
 					SessionExpiryInterval:     uint32(120),
 					SessionExpiryIntervalFlag: true,
+					TopicAliasMaximum:         uint16(65535),
 				},
 			},
 		},
@@ -1205,25 +1207,27 @@ var TPacketData = map[byte]TPacketCases{
 			Desc:    "accepted min properties mqtt5",
 			Primary: true,
 			RawBytes: []byte{
-				Connack << 4, 13, // fixed header
+				Connack << 4, 16, // fixed header
 				1, // existing session
 				CodeSuccess.Code,
-				10,                                // Properties length
+				13,                                // Properties length
 				18, 0, 5, 'm', 'o', 'c', 'h', 'i', // Assigned Client ID (18)
+				34, 255, 255, // Topic Alias Maximum (34)
 				36, 1, // Maximum Qos (36)
 			},
 			Packet: &Packet{
 				ProtocolVersion: 5,
 				FixedHeader: FixedHeader{
 					Type:      Connack,
-					Remaining: 13,
+					Remaining: 16,
 				},
 				SessionPresent: true,
 				ReasonCode:     CodeSuccess.Code,
 				Properties: Properties{
-					AssignedClientID: "mochi",
-					MaximumQos:       byte(1),
-					MaximumQosFlag:   true,
+					AssignedClientID:  "mochi",
+					TopicAliasMaximum: uint16(65535),
+					MaximumQos:        byte(1),
+					MaximumQosFlag:    true,
 				},
 			},
 		},
@@ -1252,23 +1256,25 @@ var TPacketData = map[byte]TPacketCases{
 			Desc:    "server set keepalive",
 			Primary: true,
 			RawBytes: []byte{
-				Connack << 4, 6, // fixed header
+				Connack << 4, 9, // fixed header
 				1, // existing session
 				CodeSuccess.Code,
-				3,         // Properties length
+				6,         // Properties length
 				19, 0, 10, // server keepalive
+				34, 255, 255, // Topic Alias Maximum (34)
 			},
 			Packet: &Packet{
 				ProtocolVersion: 5,
 				FixedHeader: FixedHeader{
 					Type:      Connack,
-					Remaining: 6,
+					Remaining: 9,
 				},
 				SessionPresent: true,
 				ReasonCode:     CodeSuccess.Code,
 				Properties: Properties{
 					ServerKeepAlive:     uint16(10),
 					ServerKeepAliveFlag: true,
+					TopicAliasMaximum:   uint16(65535),
 				},
 			},
 		},
