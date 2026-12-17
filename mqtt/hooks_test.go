@@ -5,7 +5,9 @@
 package mqtt
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -356,6 +358,15 @@ func TestHooksOnPublish(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorIs(t, err, packets.ErrRejectPacket)
 	require.Equal(t, uint16(10), pk.PacketID)
+
+	// ignore packet: a normal outcome, not logged as an error
+	var buf bytes.Buffer
+	h.Log = slog.New(slog.NewTextHandler(&buf, nil))
+	hook.err = packets.CodeSuccessIgnore
+	pk, err = h.OnPublish(new(Client), packets.Packet{PacketID: 10})
+	require.ErrorIs(t, err, packets.CodeSuccessIgnore)
+	require.Equal(t, uint16(10), pk.PacketID)
+	require.Empty(t, buf.String())
 }
 
 func TestHooksOnPacketRead(t *testing.T) {
