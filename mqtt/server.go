@@ -777,16 +777,22 @@ func (s *Server) processPacket(cl *Client, pk packets.Packet) error {
 			if next.FixedHeader.Type == packets.Publish {
 				next.FixedHeader.Dup = !cl.State.Inflight.IsUnsent(next.PacketID)
 			}
-			_ = cl.WritePacket(next)
-			if next.FixedHeader.Type == packets.Publish {
-				// Keep the packet in-flight until its QoS handshake completes;
-				// deleting it here would make the following PUBREC/PUBACK look
-				// like an unknown packet identifier.
-				cl.State.Inflight.MarkPublishSent(next.PacketID)
-			} else if ok := cl.State.Inflight.Delete(next.PacketID); ok {
-				atomic.AddInt64(&s.Info.Inflight, -1)
+			err := cl.WritePacket(next)
+			if errors.Is(err, packets.ErrPacketTooLarge) {
+				// [MQTT-3.1.2-25] discard the oversized packet; its send quota
+				// has not been consumed yet in this drain path.
+				cl.discardOversizedPacket(next.PacketID, false)
+			} else {
+				if next.FixedHeader.Type == packets.Publish {
+					// Keep the packet in-flight until its QoS handshake completes;
+					// deleting it here would make the following PUBREC/PUBACK look
+					// like an unknown packet identifier.
+					cl.State.Inflight.MarkPublishSent(next.PacketID)
+				} else if ok := cl.State.Inflight.Delete(next.PacketID); ok {
+					atomic.AddInt64(&s.Info.Inflight, -1)
+				}
+				cl.State.Inflight.DecreaseSendQuota()
 			}
-			cl.State.Inflight.DecreaseSendQuota()
 		}
 	}
 

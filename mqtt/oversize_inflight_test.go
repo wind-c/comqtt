@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2022 wind
+// SPDX-FileContributor: wind (573966@qq.com)
+
+package mqtt
+
+import (
+	"bytes"
+	"io"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/wind-c/comqtt/v2/mqtt/packets"
+)
+
+type oversizedDropHook struct {
+	HookBase
+	mu  sync.Mutex
+	ids []uint16
+}
+
+func (h *oversizedDropHook) ID() string { return "oversized-drop" }
+
+func (h *oversizedDropHook) Provides(b byte) bool { return b == OnQosDropped }
+
+func (h *oversizedDropHook) OnQosDropped(cl *Client, pk packets.Packet) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.ids = append(h.ids, pk.PacketID)
+}
+
+func (h *oversizedDropHook) dropped() []uint16 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]uint16, len(h.ids))
+	copy(out, h.ids)
+	return out
+}
+
+// #223: resuming a session with a smaller Maximum Packet Size must discard an
+// oversized queued PUBLISH and continue delivering the rest of the queue.
+func TestResendInflightMessagesDiscardsOversizedPacket(t *testing.T) {
+	s := newServer()
+	cl, r, w := newTestClient()
+	cl.Properties.ProtocolVersion = 5
+	cl.Properties.Props.MaximumPacketSize = 30
+	cl.ops.info = s.Info
+	atomic.StoreInt64(&s.Info.Inflight, 2)
+
+	hook := new(oversizedDropHook)
+	require.NoError(t, cl.ops.hooks.Add(hook, nil))
+
+	large := packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+		PacketID:    1,
+		TopicName:   "a/b/c",
+		Payload:     bytes.Repeat([]byte("x"), 100),
+		Created:     1,
+	}
+	small := packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+		PacketID:    2,
+		TopicName:   "a/b/c",
+		Payload:     []byte("ok"),
+		Created:     2,
+	}
+	cl.State.Inflight.Set(large)
+	cl.State.Inflight.MarkUnsent(large.PacketID)
+	cl.State.Inflight.Set(small)
+	cl.State.Inflight.MarkUnsent(small.PacketID)
+
+	var got bytes.Buffer
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		_, _ = io.Copy(&got, r)
+	}()
+
+	require.NoError(t, cl.ResendInflightMessages(true))
+	_ = w.Close()
+	<-readDone
+
+	_, ok := cl.State.Inflight.Get(large.PacketID)
+	require.False(t, ok, "oversized packet must be discarded")
+	_, ok = cl.State.Inflight.Get(small.PacketID)
+	require.True(t, ok, "following packet must remain in-flight")
+	require.Equal(t, []uint16{large.PacketID}, hook.dropped())
+	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.Inflight))
+	require.Equal(t, int32(4), atomic.LoadInt32(&cl.State.Inflight.sendQuota))
+	require.Contains(t, got.String(), "ok")
+	require.NotContains(t, got.String(), "xxxx")
+}
+
+// #223: the live write path must also discard an oversized PUBLISH instead of
+// leaving it queued in the session for a later resume.
+func TestWriteLoopDiscardsOversizedPublish(t *testing.T) {
+	s := newServer()
+	cl, _, _ := newTestClient()
+	cl.Properties.ProtocolVersion = 5
+	cl.Properties.Props.MaximumPacketSize = 20
+	cl.ops.info = s.Info
+	s.Clients.Add(cl)
+
+	hook := new(oversizedDropHook)
+	require.NoError(t, cl.ops.hooks.Add(hook, nil))
+
+	pk := packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+		TopicName:   "a/b/c",
+		Payload:     bytes.Repeat([]byte("x"), 100),
+	}
+	out, err := s.publishToClient(cl, packets.Subscription{Filter: "a/b/c", Qos: 1}, pk)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		_, ok := cl.State.Inflight.Get(out.PacketID)
+		return !ok
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, []uint16{out.PacketID}, hook.dropped())
+	require.Equal(t, int64(0), atomic.LoadInt64(&s.Info.Inflight))
+	require.Equal(t, int32(5), atomic.LoadInt32(&cl.State.Inflight.sendQuota))
+}
+
+// #223: packets drained from the quota queue must also be discarded on
+// ErrPacketTooLarge without consuming the send quota.
+func TestProcessPacketDrainDiscardsOversizedPublish(t *testing.T) {
+	s := newServer()
+	cl, _, _ := newTestClient()
+	cl.Properties.ProtocolVersion = 5
+	cl.Properties.Props.MaximumPacketSize = 1
+	cl.ops.info = s.Info
+	atomic.StoreInt64(&s.Info.Inflight, 1)
+
+	hook := new(oversizedDropHook)
+	require.NoError(t, cl.ops.hooks.Add(hook, nil))
+
+	queued := packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+		PacketID:    1,
+		TopicName:   "a/b",
+		Payload:     []byte("x"),
+		Expiry:      -1,
+	}
+	cl.State.Inflight.Set(queued)
+	cl.State.Inflight.MarkUnsent(queued.PacketID)
+	cl.State.Inflight.ResetSendQuota(1)
+
+	require.NoError(t, s.processPacket(cl, packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Puback},
+		PacketID:    99,
+	}))
+
+	_, ok := cl.State.Inflight.Get(queued.PacketID)
+	require.False(t, ok)
+	require.Equal(t, []uint16{queued.PacketID}, hook.dropped())
+	require.Equal(t, int64(0), atomic.LoadInt64(&s.Info.Inflight))
+	require.Equal(t, int32(1), atomic.LoadInt32(&cl.State.Inflight.sendQuota))
+}

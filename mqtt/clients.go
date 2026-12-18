@@ -238,8 +238,12 @@ func (cl *Client) WriteLoop() {
 
 			if err := cl.WritePacket(*pk); err != nil {
 				cl.ops.log.Error("failed publishing packet", "error", err, "client", cl.ID, "packet", pk)
-				// If it's a network error, stop the client
-				if errors.Is(err, net.ErrWriteToConnected) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
+				if errors.Is(err, packets.ErrPacketTooLarge) {
+					// [MQTT-3.1.2-25] discard packets that exceed the client's
+					// Maximum Packet Size and complete their flow locally.
+					cl.discardOversizedPacket(pk.PacketID, true)
+				} else if errors.Is(err, net.ErrWriteToConnected) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
+					// If it's a network error, stop the client
 					cl.Stop(err)
 					return
 				}
@@ -367,6 +371,12 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 		cl.ops.hooks.OnQosPublish(cl, tk, tk.Created, 0)
 		err := cl.WritePacket(tk)
 		if err != nil {
+			if errors.Is(err, packets.ErrPacketTooLarge) {
+				// [MQTT-3.1.2-25] discard the oversized packet and continue
+				// with the remaining queue instead of aborting the connection.
+				cl.discardOversizedPacket(tk.PacketID, false)
+				continue
+			}
 			return err
 		}
 
@@ -384,6 +394,21 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 	}
 
 	return nil
+}
+
+// discardOversizedPacket removes an in-flight packet that exceeds the client's
+// Maximum Packet Size. [MQTT-3.1.2-25] requires the server to discard it
+// without sending it and behave as if it had completed sending that message.
+func (cl *Client) discardOversizedPacket(id uint16, restoreSendQuota bool) {
+	tk, ok := cl.State.Inflight.Get(id)
+	if !ok || !cl.State.Inflight.Delete(id) {
+		return
+	}
+	cl.ops.hooks.OnQosDropped(cl, tk)
+	atomic.AddInt64(&cl.ops.info.Inflight, -1)
+	if restoreSendQuota && tk.FixedHeader.Type == packets.Publish {
+		cl.State.Inflight.IncreaseSendQuota()
+	}
 }
 
 // ClearInflights deletes all inflight messages for the client, e.g. for a disconnected user with a clean session.
