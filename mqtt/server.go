@@ -956,6 +956,7 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 			}
 			if ok := cl.State.Inflight.Delete(pk.PacketID); ok { // [MQTT-4.3.2-5]
 				atomic.AddInt64(&s.Info.Inflight, -1)
+				cl.State.Inflight.ReleaseQuota(pki) // [MQTT-3.1.2-22] replaced flow's slot
 			}
 		}
 	}
@@ -1404,8 +1405,11 @@ func (s *Server) processPubrec(cl *Client, pk packets.Packet) error {
 	}
 
 	if pk.ReasonCode >= packets.ErrUnspecifiedError.Code || !pk.ReasonCodeValid() { // [MQTT-4.3.3-4]
-		if ok := cl.State.Inflight.Delete(pk.PacketID); ok {
-			atomic.AddInt64(&s.Info.Inflight, -1)
+		if pki, ok := cl.State.Inflight.Get(pk.PacketID); ok {
+			if ok := cl.State.Inflight.Delete(pk.PacketID); ok {
+				atomic.AddInt64(&s.Info.Inflight, -1)
+				cl.State.Inflight.ReleaseQuota(pki) // [MQTT-3.1.2-22] flow ends without a PUBCOMP
+			}
 		}
 		cl.ops.hooks.OnQosDropped(cl, pk)
 		return nil // as per MQTT5 Section 4.13.2 paragraph 2
@@ -1424,8 +1428,11 @@ func (s *Server) processPubrel(cl *Client, pk packets.Packet) error {
 	}
 
 	if pk.ReasonCode >= packets.ErrUnspecifiedError.Code || !pk.ReasonCodeValid() { // [MQTT-4.3.3-9]
-		if ok := cl.State.Inflight.Delete(pk.PacketID); ok {
-			atomic.AddInt64(&s.Info.Inflight, -1)
+		if pki, ok := cl.State.Inflight.Get(pk.PacketID); ok {
+			if ok := cl.State.Inflight.Delete(pk.PacketID); ok {
+				atomic.AddInt64(&s.Info.Inflight, -1)
+				cl.State.Inflight.ReleaseQuota(pki) // [MQTT-3.1.2-22] flow ends without a PUBCOMP
+			}
 		}
 		cl.ops.hooks.OnQosDropped(cl, pk)
 		return nil
