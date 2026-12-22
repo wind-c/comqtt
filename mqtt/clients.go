@@ -333,8 +333,7 @@ func (cl *Client) NextPacketID() (i uint32, err error) {
 
 		i++
 
-		// Use lock-free access to avoid nested locking
-		if _, ok := cl.State.Inflight.Get(uint16(i)); !ok {
+		if _, ok := cl.State.Inflight.getOutbound(uint16(i)); !ok {
 			cl.State.packetID = i
 			return i, nil
 		}
@@ -348,6 +347,7 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 	}
 
 	for _, tk := range cl.State.Inflight.GetAll(false) {
+		tk.Mods.Inbound = isInboundAck(tk)
 		if tk.FixedHeader.Type == packets.Publish {
 			// [MQTT-3.3.1-1] DUP=1 only for packets transmitted before.
 			tk.FixedHeader.Dup = !cl.State.Inflight.IsUnsent(tk.PacketID)
@@ -392,6 +392,7 @@ func (cl *Client) ClearInflights(now, maximumExpiry int64) []uint16 {
 	for _, tk := range cl.State.Inflight.GetAll(false) {
 		if (tk.Expiry > 0 && tk.Expiry < now) || tk.Created+maximumExpiry < now {
 			if ok := cl.State.Inflight.deletePacket(tk); ok {
+				tk.Mods.Inbound = isInboundAck(tk)
 				cl.ops.hooks.OnQosDropped(cl, tk)
 				atomic.AddInt64(&cl.ops.info.Inflight, -1)
 				deleted = append(deleted, tk.PacketID)
@@ -414,6 +415,7 @@ func (cl *Client) ClearExpiredInflights(now, maximumExpiry int64) []uint16 {
 		}
 		if (tk.Expiry > 0 && tk.Expiry < now) || tk.Created+maximumExpiry < now {
 			if ok := cl.State.Inflight.deletePacket(tk); ok {
+				tk.Mods.Inbound = isInboundAck(tk)
 				cl.ops.hooks.OnQosDropped(cl, tk)
 				atomic.AddInt64(&cl.ops.info.Inflight, -1)
 				deleted = append(deleted, tk.PacketID)

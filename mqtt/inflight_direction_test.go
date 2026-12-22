@@ -6,6 +6,7 @@ package mqtt
 
 import (
 	"io"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -22,6 +23,44 @@ type publishCountHook struct {
 func (h *publishCountHook) ID() string                                { return "test-publish-count" }
 func (h *publishCountHook) Provides(b byte) bool                      { return b == OnPublished }
 func (h *publishCountHook) OnPublished(cl *Client, pk packets.Packet) { h.n.Add(1) }
+
+type qosDirectionEvent struct {
+	kind    byte
+	typ     byte
+	inbound bool
+}
+
+type qosDirectionHook struct {
+	HookBase
+	mu     sync.Mutex
+	events []qosDirectionEvent
+}
+
+func (h *qosDirectionHook) ID() string { return "test-qos-direction" }
+func (h *qosDirectionHook) Provides(b byte) bool {
+	return b == OnQosPublish || b == OnQosComplete || b == OnQosDropped
+}
+func (h *qosDirectionHook) add(kind byte, pk packets.Packet) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.events = append(h.events, qosDirectionEvent{kind: kind, typ: pk.FixedHeader.Type, inbound: pk.Mods.Inbound})
+}
+func (h *qosDirectionHook) OnQosPublish(cl *Client, pk packets.Packet, sent int64, resends int) {
+	h.add(OnQosPublish, pk)
+}
+func (h *qosDirectionHook) OnQosComplete(cl *Client, pk packets.Packet) {
+	h.add(OnQosComplete, pk)
+}
+func (h *qosDirectionHook) OnQosDropped(cl *Client, pk packets.Packet) {
+	h.add(OnQosDropped, pk)
+}
+func (h *qosDirectionHook) take() []qosDirectionEvent {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := append([]qosDirectionEvent{}, h.events...)
+	h.events = nil
+	return out
+}
 
 // #230: inbound and outbound packet identifiers are independent namespaces,
 // so the same PacketID must be able to hold both states at once.
@@ -182,4 +221,153 @@ func TestInboundQoS1KeepsOutboundSameID(t *testing.T) {
 		FixedHeader: packets.FixedHeader{Type: packets.Puback},
 		PacketID:    9,
 	}))
+}
+
+// #230 follow-up: a client SUBSCRIBE/UNSUBSCRIBE PacketID is independent of
+// an outbound server->client flow and must not be rejected as in use.
+func TestOutboundPacketIDDoesNotBlockSubscribe(t *testing.T) {
+	s := newServer()
+	cl, r, w := newTestClient()
+	cl.Properties.ProtocolVersion = 5
+	cl.State.Inflight.Set(packets.Packet{
+		PacketID:    15,
+		FixedHeader: packets.FixedHeader{Type: packets.Publish},
+	})
+	go func() {
+		require.NoError(t, s.processPacket(cl, *packets.TPacketData[packets.Subscribe].Get(packets.TSubscribeMqtt5).Packet))
+		_ = w.Close()
+	}()
+	buf, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, packets.TPacketData[packets.Suback].Get(packets.TSubackMqtt5).RawBytes, buf)
+}
+
+func TestOutboundPacketIDDoesNotBlockUnsubscribe(t *testing.T) {
+	s := newServer()
+	cl, r, w := newTestClient()
+	cl.Properties.ProtocolVersion = 5
+	cl.State.Inflight.Set(packets.Packet{
+		PacketID:    15,
+		FixedHeader: packets.FixedHeader{Type: packets.Publish},
+	})
+	s.Topics.Subscribe(cl.ID, packets.Subscription{Filter: "a/b", Qos: 0})
+	go func() {
+		require.NoError(t, s.processPacket(cl, *packets.TPacketData[packets.Unsubscribe].Get(packets.TUnsubscribeMqtt5).Packet))
+		_ = w.Close()
+	}()
+	buf, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, packets.TPacketData[packets.Unsuback].Get(packets.TUnsubackMqtt5).RawBytes, buf)
+}
+
+// #230 follow-up: server-assigned outbound PacketIDs only need to avoid
+// existing outbound flows, not client-assigned inbound flows.
+func TestNextPacketIDIgnoresInboundPacketID(t *testing.T) {
+	cl, _, _ := newTestClient()
+	cl.State.packetID = 0
+	cl.State.Inflight.Set(packets.Packet{
+		PacketID:    1,
+		FixedHeader: packets.FixedHeader{Type: packets.Pubrec},
+	})
+	id, err := cl.NextPacketID()
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), id)
+
+	cl.State.Inflight.Set(packets.Packet{
+		PacketID:    2,
+		FixedHeader: packets.FixedHeader{Type: packets.Publish},
+	})
+	id, err = cl.NextPacketID()
+	require.NoError(t, err)
+	require.Equal(t, uint32(3), id)
+}
+
+// #230 follow-up: storage hooks persist inbound and outbound flows separately
+// by using the inbound marker on hook packets.
+func TestQosHookDirectionMarkers(t *testing.T) {
+	newClient := func(t *testing.T, s *Server) (*Client, *qosDirectionHook) {
+		t.Helper()
+		hook := new(qosDirectionHook)
+		require.NoError(t, s.AddHook(hook, nil))
+		cl, r, _ := newTestClient()
+		require.NoError(t, cl.ops.hooks.Add(hook, nil))
+		go io.Copy(io.Discard, r)
+		cl.Properties.ProtocolVersion = 5
+		return cl, hook
+	}
+
+	t.Run("inbound qos1", func(t *testing.T) {
+		s := newServer()
+		cl, hook := newClient(t, s)
+		pk := *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).Packet
+		require.NoError(t, s.processPublish(cl, pk))
+		require.Equal(t, []qosDirectionEvent{
+			{kind: OnQosPublish, typ: packets.Puback, inbound: true},
+			{kind: OnQosComplete, typ: packets.Puback, inbound: true},
+		}, hook.take())
+	})
+
+	t.Run("inbound qos2", func(t *testing.T) {
+		s := newServer()
+		cl, hook := newClient(t, s)
+		pk := *packets.TPacketData[packets.Publish].Get(packets.TPublishQos2Mqtt5).Packet
+		require.NoError(t, s.processPublish(cl, pk))
+		require.NoError(t, s.processPubrel(cl, packets.Packet{
+			FixedHeader: packets.FixedHeader{Type: packets.Pubrel},
+			PacketID:    pk.PacketID,
+		}))
+		require.Equal(t, []qosDirectionEvent{
+			{kind: OnQosPublish, typ: packets.Pubrec, inbound: true},
+			{kind: OnQosComplete, typ: packets.Pubrel, inbound: true},
+		}, hook.take())
+	})
+
+	t.Run("outbound qos1", func(t *testing.T) {
+		s := newServer()
+		cl, hook := newClient(t, s)
+		cl.State.Inflight.Set(packets.Packet{
+			FixedHeader: packets.FixedHeader{Type: packets.Publish},
+			PacketID:    7,
+		})
+		require.NoError(t, s.processPuback(cl, packets.Packet{
+			FixedHeader: packets.FixedHeader{Type: packets.Puback},
+			PacketID:    7,
+		}))
+		require.Equal(t, []qosDirectionEvent{
+			{kind: OnQosComplete, typ: packets.Puback, inbound: false},
+		}, hook.take())
+	})
+
+	t.Run("outbound qos2", func(t *testing.T) {
+		s := newServer()
+		cl, hook := newClient(t, s)
+		cl.State.Inflight.Set(packets.Packet{
+			FixedHeader: packets.FixedHeader{Type: packets.Pubrel},
+			PacketID:    7,
+		})
+		require.NoError(t, s.processPubcomp(cl, packets.Packet{
+			FixedHeader: packets.FixedHeader{Type: packets.Pubcomp},
+			PacketID:    7,
+		}))
+		require.Equal(t, []qosDirectionEvent{
+			{kind: OnQosComplete, typ: packets.Pubcomp, inbound: false},
+		}, hook.take())
+	})
+
+	t.Run("outbound qos2 pubrec error", func(t *testing.T) {
+		s := newServer()
+		cl, hook := newClient(t, s)
+		cl.State.Inflight.Set(packets.Packet{
+			FixedHeader: packets.FixedHeader{Type: packets.Publish},
+			PacketID:    7,
+		})
+		require.NoError(t, s.processPubrec(cl, packets.Packet{
+			FixedHeader: packets.FixedHeader{Type: packets.Pubrec},
+			PacketID:    7,
+			ReasonCode:  packets.ErrNotAuthorized.Code,
+		}))
+		require.Equal(t, []qosDirectionEvent{
+			{kind: OnQosDropped, typ: packets.Pubrec, inbound: false},
+		}, hook.take())
+	})
 }
