@@ -160,3 +160,84 @@ func TestProcessPacketDrainDiscardsOversizedPublish(t *testing.T) {
 	require.Equal(t, int64(0), atomic.LoadInt64(&s.Info.Inflight))
 	require.Equal(t, int32(1), atomic.LoadInt32(&cl.State.Inflight.sendQuota))
 }
+
+// #223 follow-up: after ACKing m1, the drain path must skip a discarded
+// oversized m2 and immediately transmit m3 in the same processPacket call,
+// without waiting for another inbound packet.
+func TestProcessPacketDrainSkipsDiscardedOversizeToNext(t *testing.T) {
+	s := newServer()
+	cl, r, w := newTestClient()
+	cl.Properties.ProtocolVersion = 5
+	cl.Properties.Props.MaximumPacketSize = 30
+	cl.ops.info = s.Info
+	atomic.StoreInt64(&s.Info.Inflight, 3)
+
+	hook := new(oversizedDropHook)
+	require.NoError(t, cl.ops.hooks.Add(hook, nil))
+
+	small := func(id uint16, payload string, created int64) packets.Packet {
+		return packets.Packet{
+			FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+			PacketID:    id,
+			TopicName:   "a/b",
+			Payload:     []byte(payload),
+			Created:     created,
+			Expiry:      -1,
+		}
+	}
+	m1 := small(1, "one", 1)
+	m2 := packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+		PacketID:    2,
+		TopicName:   "a/b",
+		Payload:     bytes.Repeat([]byte("x"), 100),
+		Created:     2,
+		Expiry:      -1,
+	}
+	m3 := small(3, "three", 3)
+	for _, pk := range []packets.Packet{m1, m2, m3} {
+		cl.State.Inflight.Set(pk)
+		cl.State.Inflight.MarkUnsent(pk.PacketID)
+	}
+	cl.State.Inflight.ResetSendQuota(1)
+
+	var got bytes.Buffer
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		_, _ = io.Copy(&got, r)
+	}()
+
+	// Quota allows m1 to drain (one successful send per processPacket).
+	require.NoError(t, s.processPacket(cl, packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Puback},
+		PacketID:    99,
+	}))
+	_, ok := cl.State.Inflight.Get(m1.PacketID)
+	require.True(t, ok)
+	require.False(t, cl.State.Inflight.IsUnsent(m1.PacketID))
+	require.Equal(t, int32(0), atomic.LoadInt32(&cl.State.Inflight.sendQuota))
+
+	// ACK m1 frees one slot: m2 is discarded and m3 is transmitted immediately.
+	require.NoError(t, s.processPacket(cl, packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Puback},
+		PacketID:    m1.PacketID,
+	}))
+	_ = w.Close()
+	<-readDone
+
+	_, ok = cl.State.Inflight.Get(m1.PacketID)
+	require.False(t, ok, "acked m1 must be removed")
+	_, ok = cl.State.Inflight.Get(m2.PacketID)
+	require.False(t, ok, "oversized m2 must be discarded")
+	_, ok = cl.State.Inflight.Get(m3.PacketID)
+	require.True(t, ok, "m3 must remain in-flight")
+	require.False(t, cl.State.Inflight.IsUnsent(m3.PacketID), "m3 must have been sent")
+	require.Equal(t, []uint16{m2.PacketID}, hook.dropped())
+	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.Inflight))
+	require.Equal(t, int32(0), atomic.LoadInt32(&cl.State.Inflight.sendQuota))
+
+	require.Contains(t, got.String(), "one")
+	require.Contains(t, got.String(), "three")
+	require.NotContains(t, got.String(), "xxxx")
+}

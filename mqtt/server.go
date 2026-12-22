@@ -771,29 +771,34 @@ func (s *Server) processPacket(cl *Client, pk packets.Packet) error {
 		return err
 	}
 
-	if cl.State.Inflight.Len() > 0 && atomic.LoadInt32(&cl.State.Inflight.sendQuota) > 0 {
+	for cl.State.Inflight.Len() > 0 && atomic.LoadInt32(&cl.State.Inflight.sendQuota) > 0 {
 		next, ok := cl.State.Inflight.NextImmediate()
-		if ok {
-			if next.FixedHeader.Type == packets.Publish {
-				next.FixedHeader.Dup = !cl.State.Inflight.IsUnsent(next.PacketID)
-			}
-			err := cl.WritePacket(next)
-			if errors.Is(err, packets.ErrPacketTooLarge) {
-				// [MQTT-3.1.2-25] discard the oversized packet; its send quota
-				// has not been consumed yet in this drain path.
-				cl.discardOversizedPacket(next.PacketID, false)
-			} else {
-				if next.FixedHeader.Type == packets.Publish {
-					// Keep the packet in-flight until its QoS handshake completes;
-					// deleting it here would make the following PUBREC/PUBACK look
-					// like an unknown packet identifier.
-					cl.State.Inflight.MarkPublishSent(next.PacketID)
-				} else if ok := cl.State.Inflight.Delete(next.PacketID); ok {
-					atomic.AddInt64(&s.Info.Inflight, -1)
-				}
-				cl.State.Inflight.DecreaseSendQuota()
-			}
+		if !ok {
+			break
 		}
+		if next.FixedHeader.Type == packets.Publish {
+			next.FixedHeader.Dup = !cl.State.Inflight.IsUnsent(next.PacketID)
+		}
+		err := cl.WritePacket(next)
+		if errors.Is(err, packets.ErrPacketTooLarge) {
+			// [MQTT-3.1.2-25] discard the oversized packet; its send quota
+			// has not been consumed yet in this drain path.
+			cl.discardOversizedPacket(next.PacketID, false)
+			continue
+		}
+		if next.FixedHeader.Type == packets.Publish {
+			// Keep the packet in-flight until its QoS handshake completes;
+			// deleting it here would make the following PUBREC/PUBACK look
+			// like an unknown packet identifier.
+			cl.State.Inflight.MarkPublishSent(next.PacketID)
+		} else if ok := cl.State.Inflight.Delete(next.PacketID); ok {
+			atomic.AddInt64(&s.Info.Inflight, -1)
+		}
+		cl.State.Inflight.DecreaseSendQuota()
+		// Preserve the previous behaviour of sending at most one queued packet
+		// successfully per inbound packet; the loop only skips discarded
+		// oversized packets.
+		break
 	}
 
 	return nil
