@@ -495,11 +495,11 @@ func TestEstablishConnectionReadError(t *testing.T) {
 	// CONNACK now includes AuthenticationMethod (echoed from connect) and Topic Alias Maximum
 	connack := []byte{
 		packets.Connack << 4, 14, // fixed header (remaining=14): session+reason+props_len+props
-		0x00,                   // session present = false
+		0x00,                     // session present = false
 		packets.CodeSuccess.Code, // reason code
-		0x0b,                   // properties length (11 bytes)
-		0x15,                   // AuthenticationMethod property ID
-		0x00, 0x05,             // UTF-8 string length
+		0x0b,                     // properties length (11 bytes)
+		0x15,                     // AuthenticationMethod property ID
+		0x00, 0x05,               // UTF-8 string length
 		'S', 'H', 'A', '-', '1',
 		0x22, 0xff, 0xff, // Topic Alias Maximum (65535)
 	}
@@ -1654,7 +1654,7 @@ func TestServerSendConnackEchoAuthenticationMethod(t *testing.T) {
 	// Then reason code
 	// Then properties (variable length)
 	pk := packets.Packet{
-		FixedHeader:    packets.FixedHeader{Type: packets.Connack},
+		FixedHeader:     packets.FixedHeader{Type: packets.Connack},
 		ProtocolVersion: 5,
 	}
 	err = pk.ConnackDecode(buf[2:]) // skip fixed header
@@ -1828,7 +1828,9 @@ func TestServerProcessPacketPublishQos1PacketIDInUse(t *testing.T) {
 	buf, err := io.ReadAll(r)
 	require.NoError(t, err)
 	require.Equal(t, packets.TPacketData[packets.Puback].Get(packets.TPuback).RawBytes, buf)
-	require.Equal(t, int64(0), atomic.LoadInt64(&s.Info.Inflight))
+	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.Inflight))
+	_, ok := cl.State.Inflight.Get(7)
+	require.True(t, ok, "inbound QoS1 packet id must not delete the outbound flow")
 }
 
 func TestServerProcessPacketPublishQos2PacketIDInUse(t *testing.T) {
@@ -1846,7 +1848,7 @@ func TestServerProcessPacketPublishQos2PacketIDInUse(t *testing.T) {
 
 	buf, err := io.ReadAll(r)
 	require.NoError(t, err)
-	require.Equal(t, packets.TPacketData[packets.Pubrec].Get(packets.TPubrecMqtt5IDInUse).RawBytes, buf)
+	require.Equal(t, packets.TPacketData[packets.Pubrec].Get(packets.TPubrecMqtt5).RawBytes, buf)
 	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.Inflight))
 }
 
@@ -2589,7 +2591,7 @@ func TestServerProcessPacketPubrel(t *testing.T) {
 	cl.State.Inflight.sendQuota = 3
 	cl.State.Inflight.receiveQuota = 3
 
-	cl.State.Inflight.Set(packets.Packet{PacketID: pID})
+	cl.State.Inflight.Set(packets.Packet{PacketID: pID, FixedHeader: packets.FixedHeader{Type: packets.Pubrec}})
 	atomic.AddInt64(&s.Info.Inflight, 1)
 
 	recv := make(chan []byte)
@@ -2653,7 +2655,7 @@ func TestServerProcessPacketPubrelBadReason(t *testing.T) {
 	pID := uint16(7)
 	s := newServer()
 	cl, _, _ := newTestClient()
-	cl.State.Inflight.Set(packets.Packet{PacketID: pID})
+	cl.State.Inflight.Set(packets.Packet{PacketID: pID, FixedHeader: packets.FixedHeader{Type: packets.Pubrec}})
 	err := s.processPacket(cl, *packets.TPacketData[packets.Pubrel].Get(packets.TPubrelInvalidReason).Packet)
 	require.NoError(t, err)
 	require.Equal(t, int64(-1), atomic.LoadInt64(&s.Info.Inflight))
