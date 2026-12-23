@@ -83,7 +83,9 @@ func TestRetainedKey(t *testing.T) {
 
 func TestInflightKey(t *testing.T) {
 	k := inflightKey(&mqtt.Client{ID: "cl1"}, packets.Packet{PacketID: 1})
-	require.Equal(t, "1", k)
+	require.Equal(t, "out:1", k)
+	k = inflightKey(&mqtt.Client{ID: "cl1"}, packets.Packet{PacketID: 1, Mods: packets.Mods{Inbound: true}})
+	require.Equal(t, "in:1", k)
 }
 
 func TestID(t *testing.T) {
