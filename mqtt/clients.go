@@ -452,6 +452,7 @@ func (cl *Client) ClearExpiredInflights(now, maximumExpiry int64) []uint16 {
 				tk.Mods.Inbound = isInboundAck(tk)
 				cl.ops.hooks.OnQosDropped(cl, tk)
 				atomic.AddInt64(&cl.ops.info.Inflight, -1)
+				cl.State.Inflight.ReleaseQuota(tk) // [MQTT-3.1.2-22] expiry ends the flow
 				deleted = append(deleted, tk.PacketID)
 			}
 		}

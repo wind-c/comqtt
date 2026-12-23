@@ -307,3 +307,21 @@ func (i *Inflight) ResetSendQuota(n int32) {
 	atomic.StoreInt32(&i.sendQuota, n)
 	atomic.StoreInt32(&i.maximumSendQuota, n)
 }
+
+// ReleaseQuota restores the flow-control slots an inflight entry holds when it
+// is removed outside the normal QoS handshake: a PUBLISH holds one send slot,
+// a PUBREL ack holds one send plus one receive slot, a PUBREC ack holds one
+// receive slot. [MQTT-3.1.2-22]
+func (i *Inflight) ReleaseQuota(m packets.Packet) {
+	switch m.FixedHeader.Type {
+	case packets.Publish:
+		if m.Expiry >= 0 {
+			i.IncreaseSendQuota()
+		}
+	case packets.Pubrel:
+		i.IncreaseSendQuota()
+		i.IncreaseReceiveQuota()
+	case packets.Pubrec:
+		i.IncreaseReceiveQuota()
+	}
+}
