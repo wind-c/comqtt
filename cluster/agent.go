@@ -241,7 +241,11 @@ func (a *Agent) raftApplyListener() {
 	for {
 		select {
 		case msg := <-a.raftNotifyCh:
-			if msg.NodeID == "" || msg.NodeID == a.GetLocalName() || len(msg.Payload) == 0 {
+			// the entries of the local node are indexed too: a filter is only
+			// reported when its first node subscribes and when its last node
+			// leaves, so skipping ours would hide the nodes that share the
+			// filter with us. the local node is left out when forwarding.
+			if msg.NodeID == "" || len(msg.Payload) == 0 {
 				continue
 			}
 			filter := string(msg.Payload)
