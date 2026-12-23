@@ -1179,17 +1179,6 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		out.FixedHeader.Qos = s.Options.Capabilities.MaximumQos // [MQTT-3.2.2-9]
 	}
 
-	if cl.Properties.Props.TopicAliasMaximum > 0 {
-		var aliasExists bool
-		out.Properties.TopicAlias, aliasExists = cl.State.TopicAliases.Outbound.Set(pk.TopicName)
-		if out.Properties.TopicAlias > 0 {
-			out.Properties.TopicAliasFlag = true
-			if aliasExists {
-				out.TopicName = ""
-			}
-		}
-	}
-
 	if out.FixedHeader.Qos > 0 {
 		i, err := cl.NextPacketID() // [MQTT-4.3.2-1] [MQTT-4.3.3-1]
 		if err != nil {
@@ -1199,24 +1188,49 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		}
 
 		out.PacketID = uint16(i) // [MQTT-2.2.1-4]
+
+		// Store a canonical copy in inflight: the full topic name and no Topic Alias.
+		// A Topic Alias mapping exists only for the lifetime of a single Network
+		// Connection [MQTT-3.3.2-7] and must not be carried forward across
+		// connections. The queued packet may be resent to a resumed session on a
+		// new connection whose Topic Alias Maximum differs (or is zero), so the
+		// inflight copy must retain the full topic. Only the wire copy `out` below
+		// carries the alias optimization for the current connection.
+		storeOut := out
+		storeOut.TopicName = pk.TopicName
+		storeOut.Properties.TopicAlias = 0
+		storeOut.Properties.TopicAliasFlag = false
+
 		sentQuota := atomic.LoadInt32(&cl.State.Inflight.sendQuota)
 
-		if ok := cl.State.Inflight.Set(out); ok { // [MQTT-4.3.2-3] [MQTT-4.3.3-3]
-			cl.State.Inflight.MarkUnsent(out.PacketID)
+		if ok := cl.State.Inflight.Set(storeOut); ok { // [MQTT-4.3.2-3] [MQTT-4.3.3-3]
+			cl.State.Inflight.MarkUnsent(storeOut.PacketID)
 			atomic.AddInt64(&s.Info.Inflight, 1)
-			s.hooks.OnQosPublish(cl, out, out.Created, 0)
+			s.hooks.OnQosPublish(cl, storeOut, storeOut.Created, 0)
 			cl.State.Inflight.DecreaseSendQuota()
 		}
 
 		if sentQuota == 0 && atomic.LoadInt32(&cl.State.Inflight.maximumSendQuota) > 0 {
 			out.Expiry = -1
-			cl.State.Inflight.Set(out)
+			storeOut.Expiry = -1
+			cl.State.Inflight.Set(storeOut)
 			return out, nil
 		}
 	}
 
 	if cl.Net.Conn == nil || cl.Closed() {
 		return out, packets.CodeDisconnect
+	}
+
+	if cl.Properties.Props.TopicAliasMaximum > 0 {
+		var aliasExists bool
+		out.Properties.TopicAlias, aliasExists = cl.State.TopicAliases.Outbound.Set(pk.TopicName)
+		if out.Properties.TopicAlias > 0 {
+			out.Properties.TopicAliasFlag = true
+			if aliasExists {
+				out.TopicName = ""
+			}
+		}
 	}
 
 	select {
