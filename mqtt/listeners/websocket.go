@@ -193,3 +193,8 @@ func (ws *wsConn) Write(p []byte) (int, error) {
 func (ws *wsConn) Close() error {
 	return ws.Conn.Close()
 }
+
+// Unwrap returns the underlying network connection.
+func (ws *wsConn) Unwrap() net.Conn {
+	return ws.Conn
+}
