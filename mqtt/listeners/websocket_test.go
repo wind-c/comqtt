@@ -5,6 +5,7 @@
 package listeners
 
 import (
+	"crypto/tls"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -152,4 +153,33 @@ func TestWebsocketConnectionReads(t *testing.T) {
 
 	s.Close()
 	_ = ws.Close()
+}
+
+func TestWebsocketConnUnwrap(t *testing.T) {
+	l := NewWebsocket("t1", testAddr, nil)
+	_ = l.Init(logger)
+
+	checked := make(chan struct{})
+	l.establish = func(id string, c net.Conn) error {
+		unwrapper, ok := c.(interface{ Unwrap() net.Conn })
+		require.True(t, ok)
+		_, ok = unwrapper.Unwrap().(*tls.Conn)
+		require.True(t, ok)
+		close(checked)
+		return nil
+	}
+
+	s := httptest.NewTLSServer(http.HandlerFunc(l.handler))
+	defer s.Close()
+	dialer := *websocket.DefaultDialer
+	dialer.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	ws, _, err := dialer.Dial("wss"+strings.TrimPrefix(s.URL, "https"), nil)
+	require.NoError(t, err)
+	defer ws.Close()
+
+	select {
+	case <-checked:
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for unwrap check")
+	}
 }

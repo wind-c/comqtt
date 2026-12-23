@@ -241,3 +241,61 @@ func TestProcessPacketDrainSkipsDiscardedOversizeToNext(t *testing.T) {
 	require.Contains(t, got.String(), "three")
 	require.NotContains(t, got.String(), "xxxx")
 }
+
+// #223/#230: discarding an oversized packet must only delete the entry in its
+// own direction namespace, not an inbound/outbound flow sharing the PacketID.
+func TestDiscardOversizedPacketPreservesOppositeDirectionSameID(t *testing.T) {
+	newState := func(t *testing.T) (*Server, *Client, *oversizedDropHook) {
+		t.Helper()
+		s := newServer()
+		cl, _, _ := newTestClient()
+		cl.ops.info = s.Info
+		hook := new(oversizedDropHook)
+		require.NoError(t, cl.ops.hooks.Add(hook, nil))
+		return s, cl, hook
+	}
+	out := packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+		PacketID:    1,
+		TopicName:   "a/b",
+		Payload:     bytes.Repeat([]byte("x"), 100),
+	}
+	in := packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Pubrec},
+		PacketID:    1,
+	}
+
+	t.Run("outbound discard keeps inbound", func(t *testing.T) {
+		s, cl, hook := newState(t)
+		atomic.StoreInt64(&s.Info.Inflight, 2)
+		cl.State.Inflight.Set(out)
+		cl.State.Inflight.Set(in)
+
+		cl.discardOversizedPacket(out, false)
+
+		_, ok := cl.State.Inflight.getOutbound(1)
+		require.False(t, ok)
+		got, ok := cl.State.Inflight.getInbound(1)
+		require.True(t, ok)
+		require.Equal(t, packets.Pubrec, got.FixedHeader.Type)
+		require.Equal(t, []uint16{1}, hook.dropped())
+		require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.Inflight))
+	})
+
+	t.Run("inbound discard keeps outbound", func(t *testing.T) {
+		s, cl, hook := newState(t)
+		atomic.StoreInt64(&s.Info.Inflight, 2)
+		cl.State.Inflight.Set(out)
+		cl.State.Inflight.Set(in)
+
+		cl.discardOversizedPacket(in, false)
+
+		_, ok := cl.State.Inflight.getInbound(1)
+		require.False(t, ok)
+		got, ok := cl.State.Inflight.getOutbound(1)
+		require.True(t, ok)
+		require.Equal(t, packets.Publish, got.FixedHeader.Type)
+		require.Equal(t, []uint16{1}, hook.dropped())
+		require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.Inflight))
+	})
+}

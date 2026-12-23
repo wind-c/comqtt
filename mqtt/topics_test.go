@@ -412,6 +412,28 @@ func TestIndexTrim(t *testing.T) {
 	require.Nil(t, index.root.particles.get("a"))
 }
 
+func TestIndexTrimKeepsInlineSubscription(t *testing.T) {
+	index := NewTopicsIndex()
+	handler := func(cl *Client, sub packets.Subscription, pk packets.Packet) {}
+	index.InlineSubscribe(InlineSubscription{
+		Handler: handler,
+		Subscription: packets.Subscription{
+			Filter:     "a/+/update",
+			Identifier: 1,
+		},
+	})
+	index.Subscribe("cl1", packets.Subscription{Filter: "a/+/update/documents"})
+
+	ok, _ := index.Unsubscribe("a/+/update/documents", "cl1")
+	require.True(t, ok)
+
+	update := index.root.particles.get("a").particles.get("+").particles.get("update")
+	require.NotNil(t, update)
+	require.Nil(t, update.particles.get("documents"))
+	subs := index.Subscribers("a/dev/update")
+	require.Len(t, subs.InlineSubscriptions, 1)
+}
+
 func TestIndexSet(t *testing.T) {
 	index := NewTopicsIndex()
 	child := index.set("a/b/c", 0)
