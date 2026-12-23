@@ -60,7 +60,9 @@ func TestRetainedKey(t *testing.T) {
 
 func TestInflightKey(t *testing.T) {
 	k := inflightKey(&mqtt.Client{ID: "cl1"}, packets.Packet{PacketID: 1})
-	require.Equal(t, storage.InflightKey+"_cl1:1", k)
+	require.Equal(t, storage.InflightKey+"_cl1:out:1", k)
+	k = inflightKey(&mqtt.Client{ID: "cl1"}, packets.Packet{PacketID: 1, Mods: packets.Mods{Inbound: true}})
+	require.Equal(t, storage.InflightKey+"_cl1:in:1", k)
 }
 
 func TestSysInfoKey(t *testing.T) {
@@ -442,6 +444,42 @@ func TestOnQosPublishThenQOSComplete(t *testing.T) {
 	err = h.db.One("ID", inflightKey(client, pk), r)
 	require.Error(t, err)
 	require.Equal(t, storm.ErrNotFound, err)
+}
+
+func TestOnQosPublishSeparatesSamePacketIDByDirection(t *testing.T) {
+	h := new(Hook)
+	h.SetOpts(logger, nil)
+	err := h.Init(nil)
+	require.NoError(t, err)
+	defer teardown(t, h.config.Path, h)
+
+	out := packets.Packet{
+		PacketID:    1,
+		FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 2},
+		TopicName:   "a/b",
+	}
+	in := packets.Packet{
+		PacketID:    1,
+		FixedHeader: packets.FixedHeader{Type: packets.Pubrec},
+		Mods:        packets.Mods{Inbound: true},
+	}
+
+	h.OnQosPublish(client, out, time.Now().Unix(), 0)
+	h.OnQosPublish(client, in, time.Now().Unix(), 0)
+
+	var m storage.Message
+	require.NoError(t, h.db.One("ID", inflightKey(client, out), &m))
+	require.Equal(t, packets.Publish, m.FixedHeader.Type)
+	require.NoError(t, h.db.One("ID", inflightKey(client, in), &m))
+	require.Equal(t, packets.Pubrec, m.FixedHeader.Type)
+
+	h.OnQosComplete(client, packets.Packet{PacketID: 1, FixedHeader: packets.FixedHeader{Type: packets.Pubcomp}})
+	err = h.db.One("ID", inflightKey(client, out), &m)
+	require.ErrorIs(t, err, storm.ErrNotFound)
+	require.NoError(t, h.db.One("ID", inflightKey(client, in), &m))
+
+	h.OnQosComplete(client, packets.Packet{PacketID: 1, FixedHeader: packets.FixedHeader{Type: packets.Pubrel}, Mods: packets.Mods{Inbound: true}})
+	require.ErrorIs(t, h.db.One("ID", inflightKey(client, in), &m), storm.ErrNotFound)
 }
 
 func TestOnQosPublishNoDB(t *testing.T) {

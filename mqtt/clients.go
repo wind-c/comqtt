@@ -238,8 +238,12 @@ func (cl *Client) WriteLoop() {
 
 			if err := cl.WritePacket(*pk); err != nil {
 				cl.ops.log.Error("failed publishing packet", "error", err, "client", cl.ID, "packet", pk)
-				// If it's a network error, stop the client
-				if errors.Is(err, net.ErrWriteToConnected) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
+				if errors.Is(err, packets.ErrPacketTooLarge) {
+					// [MQTT-3.1.2-25] discard packets that exceed the client's
+					// Maximum Packet Size and complete their flow locally.
+					cl.discardOversizedPacket(*pk, true)
+				} else if errors.Is(err, net.ErrWriteToConnected) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
+					// If it's a network error, stop the client
 					cl.Stop(err)
 					return
 				}
@@ -333,8 +337,7 @@ func (cl *Client) NextPacketID() (i uint32, err error) {
 
 		i++
 
-		// Use lock-free access to avoid nested locking
-		if _, ok := cl.State.Inflight.Get(uint16(i)); !ok {
+		if _, ok := cl.State.Inflight.getOutbound(uint16(i)); !ok {
 			cl.State.packetID = i
 			return i, nil
 		}
@@ -348,6 +351,7 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 	}
 
 	for _, tk := range cl.State.Inflight.GetAll(false) {
+		tk.Mods.Inbound = isInboundAck(tk)
 		if tk.FixedHeader.Type == packets.Publish {
 			// [MQTT-3.3.1-1] DUP=1 only for packets transmitted before.
 			tk.FixedHeader.Dup = !cl.State.Inflight.IsUnsent(tk.PacketID)
@@ -367,6 +371,12 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 		cl.ops.hooks.OnQosPublish(cl, tk, tk.Created, 0)
 		err := cl.WritePacket(tk)
 		if err != nil {
+			if errors.Is(err, packets.ErrPacketTooLarge) {
+				// [MQTT-3.1.2-25] discard the oversized packet and continue
+				// with the remaining queue instead of aborting the connection.
+				cl.discardOversizedPacket(tk, false)
+				continue
+			}
 			return err
 		}
 
@@ -376,7 +386,7 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 		}
 
 		if tk.FixedHeader.Type == packets.Puback || tk.FixedHeader.Type == packets.Pubcomp {
-			if ok := cl.State.Inflight.Delete(tk.PacketID); ok {
+			if ok := cl.State.Inflight.deletePacket(tk); ok {
 				cl.ops.hooks.OnQosComplete(cl, tk)
 				atomic.AddInt64(&cl.ops.info.Inflight, -1)
 			}
@@ -386,12 +396,37 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 	return nil
 }
 
+// discardOversizedPacket removes an in-flight packet that exceeds the client's
+// Maximum Packet Size. [MQTT-3.1.2-25] requires the server to discard it
+// without sending it and behave as if it had completed sending that message.
+func (cl *Client) discardOversizedPacket(m packets.Packet, restoreSendQuota bool) {
+	var (
+		tk packets.Packet
+		ok bool
+	)
+	if isInboundAck(m) {
+		tk, ok = cl.State.Inflight.getInbound(m.PacketID)
+	} else {
+		tk, ok = cl.State.Inflight.getOutbound(m.PacketID)
+	}
+	if !ok || !cl.State.Inflight.deletePacket(tk) {
+		return
+	}
+	tk.Mods.Inbound = isInboundAck(tk)
+	cl.ops.hooks.OnQosDropped(cl, tk)
+	atomic.AddInt64(&cl.ops.info.Inflight, -1)
+	if restoreSendQuota && tk.FixedHeader.Type == packets.Publish {
+		cl.State.Inflight.IncreaseSendQuota()
+	}
+}
+
 // ClearInflights deletes all inflight messages for the client, e.g. for a disconnected user with a clean session.
 func (cl *Client) ClearInflights(now, maximumExpiry int64) []uint16 {
 	deleted := []uint16{}
 	for _, tk := range cl.State.Inflight.GetAll(false) {
 		if (tk.Expiry > 0 && tk.Expiry < now) || tk.Created+maximumExpiry < now {
-			if ok := cl.State.Inflight.Delete(tk.PacketID); ok {
+			if ok := cl.State.Inflight.deletePacket(tk); ok {
+				tk.Mods.Inbound = isInboundAck(tk)
 				cl.ops.hooks.OnQosDropped(cl, tk)
 				atomic.AddInt64(&cl.ops.info.Inflight, -1)
 				deleted = append(deleted, tk.PacketID)
@@ -413,7 +448,8 @@ func (cl *Client) ClearExpiredInflights(now, maximumExpiry int64) []uint16 {
 			continue
 		}
 		if (tk.Expiry > 0 && tk.Expiry < now) || tk.Created+maximumExpiry < now {
-			if ok := cl.State.Inflight.Delete(tk.PacketID); ok {
+			if ok := cl.State.Inflight.deletePacket(tk); ok {
+				tk.Mods.Inbound = isInboundAck(tk)
 				cl.ops.hooks.OnQosDropped(cl, tk)
 				atomic.AddInt64(&cl.ops.info.Inflight, -1)
 				cl.State.Inflight.ReleaseQuota(tk) // [MQTT-3.1.2-22] expiry ends the flow

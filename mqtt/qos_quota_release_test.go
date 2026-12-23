@@ -190,29 +190,47 @@ func TestClearExpiredInflightsReleasesQuota(t *testing.T) {
 	require.Equal(t, int32(2), atomic.LoadInt32(&cl.State.Inflight.receiveQuota))
 }
 
-// TestProcessPublishPacketIDReuseReleasesQuota proves that when an inbound
-// PUBLISH reuses a packet id still holding an outbound flow, ending that flow
-// releases its send slot instead of leaking it.
-func TestProcessPublishPacketIDReuseReleasesQuota(t *testing.T) {
+// TestQueuedPublishExpiryDoesNotReleaseSendQuota verifies that expiring a
+// PUBLISH queued behind an exhausted receive window does not restore a send
+// slot that was never consumed.
+func TestQueuedPublishExpiryDoesNotReleaseSendQuota(t *testing.T) {
 	s := newServer()
 	cl, r, _ := newTestClient()
 	cl.Properties.ProtocolVersion = 5
-	cl.State.Inflight.ResetSendQuota(2)
-	cl.State.Inflight.DecreaseSendQuota() // slot held by the entry below
-
-	cl.State.Inflight.Set(packets.Packet{
-		FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
-		PacketID:    5, TopicName: "a/b",
-	})
-	atomic.AddInt64(&s.Info.Inflight, 1)
-
+	cl.ops.info = s.Info
+	cl.State.Inflight.ResetSendQuota(1)
+	s.Clients.Add(cl)
 	recv := startDrainReader(t, r)
 
-	err := s.processPacket(cl, packets.Packet{
-		FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
-		PacketID:    5, TopicName: "a/b", Payload: []byte("x"),
-	})
+	sub := packets.Subscription{Filter: "a/b", Qos: 1}
+	mk := func(payload string) packets.Packet {
+		return packets.Packet{
+			FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+			TopicName:   "a/b",
+			Payload:     []byte(payload),
+		}
+	}
+
+	_, err := s.publishToClient(cl, sub, mk("one"))
 	require.NoError(t, err)
-	require.Equal(t, int32(2), atomic.LoadInt32(&cl.State.Inflight.sendQuota))
-	_ = recv
+	require.Contains(t, string(<-recv), "one")
+	require.Equal(t, int32(0), atomic.LoadInt32(&cl.State.Inflight.sendQuota))
+
+	// Quota is exhausted, so this PUBLISH is queued without consuming a slot.
+	out2, err := s.publishToClient(cl, sub, mk("two"))
+	require.NoError(t, err)
+	pk2, ok := cl.State.Inflight.getOutbound(out2.PacketID)
+	require.True(t, ok)
+	require.Equal(t, int64(-1), pk2.Expiry)
+	require.True(t, cl.State.Inflight.IsUnsent(out2.PacketID))
+	require.Equal(t, int32(0), atomic.LoadInt32(&cl.State.Inflight.sendQuota))
+
+	// Expire the queued unsent PUBLISH while the first PUBLISH is still in flight.
+	s.Options.Capabilities.MaximumMessageExpiryInterval = 0
+	s.clearExpiredInflights(1)
+
+	_, ok = cl.State.Inflight.getOutbound(out2.PacketID)
+	require.False(t, ok, "queued publish should have expired")
+	require.Equal(t, int32(0), atomic.LoadInt32(&cl.State.Inflight.sendQuota),
+		"releasing a queued publish that never consumed a send slot must not restore quota")
 }
