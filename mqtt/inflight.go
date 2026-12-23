@@ -15,7 +15,8 @@ import (
 // Inflight is a map of InflightMessage keyed on packet id.
 type Inflight struct {
 	sync.RWMutex
-	internal            map[uint16]packets.Packet // internal contains the inflight packets
+	internal            map[uint16]packets.Packet // outbound (server->client) inflight packets
+	inbound             map[uint16]packets.Packet // inbound (client->server) qos ack state
 	unsent              map[uint16]struct{}       // PUBLISH packets not yet transmitted to the client
 	receiveQuota        int32                     // remaining inbound qos quota for flow control
 	sendQuota           int32                     // remaining outbound qos quota for flow control
@@ -23,10 +24,21 @@ type Inflight struct {
 	maximumSendQuota    int32                     // maximum allowed send quota
 }
 
+// isInboundAck reports whether m belongs to the client->server packet
+// identifier namespace as an acknowledgement state.
+func isInboundAck(m packets.Packet) bool {
+	switch m.FixedHeader.Type {
+	case packets.Puback, packets.Pubrec, packets.Pubcomp:
+		return true
+	}
+	return false
+}
+
 // NewInflights returns a new instance of an Inflight packets map.
 func NewInflights() *Inflight {
 	return &Inflight{
 		internal: map[uint16]packets.Packet{},
+		inbound:  map[uint16]packets.Packet{},
 		unsent:   map[uint16]struct{}{},
 	}
 }
@@ -35,6 +47,12 @@ func NewInflights() *Inflight {
 func (i *Inflight) Set(m packets.Packet) bool {
 	i.Lock()
 	defer i.Unlock()
+
+	if isInboundAck(m) {
+		_, ok := i.inbound[m.PacketID]
+		i.inbound[m.PacketID] = m
+		return !ok
+	}
 
 	_, ok := i.internal[m.PacketID]
 	i.internal[m.PacketID] = m
@@ -56,14 +74,31 @@ func (i *Inflight) GetNoLock(id uint16) (packets.Packet, bool) {
 	if m, ok := i.internal[id]; ok {
 		return m, true
 	}
+	if m, ok := i.inbound[id]; ok {
+		return m, true
+	}
 	return packets.Packet{}, false
+}
+
+func (i *Inflight) getOutbound(id uint16) (packets.Packet, bool) {
+	i.RLock()
+	defer i.RUnlock()
+	m, ok := i.internal[id]
+	return m, ok
+}
+
+func (i *Inflight) getInbound(id uint16) (packets.Packet, bool) {
+	i.RLock()
+	defer i.RUnlock()
+	m, ok := i.inbound[id]
+	return m, ok
 }
 
 // Len returns the size of the inflight messages map.
 func (i *Inflight) Len() int {
 	i.RLock()
 	defer i.RUnlock()
-	return len(i.internal)
+	return len(i.internal) + len(i.inbound)
 }
 
 // Clone returns a new instance of Inflight with the same message data.
@@ -74,6 +109,9 @@ func (i *Inflight) Clone() *Inflight {
 	defer i.RUnlock()
 	for k, v := range i.internal {
 		c.internal[k] = v
+	}
+	for k, v := range i.inbound {
+		c.inbound[k] = v
 	}
 	for id := range i.unsent {
 		if _, ok := c.internal[id]; ok {
@@ -93,21 +131,31 @@ func (i *Inflight) GetAll(immediate bool) []packets.Packet {
 // getAllNoLock returns all the inflight messages without locking.
 func (i *Inflight) getAllNoLock(immediate bool) []packets.Packet {
 	m := []packets.Packet{}
-	for _, v := range i.internal {
+	add := func(v packets.Packet) {
 		if !immediate || (immediate && v.Expiry < 0) {
 			m = append(m, v)
 		}
+	}
+	for _, v := range i.internal {
+		add(v)
+	}
+	for _, v := range i.inbound {
+		add(v)
 	}
 
 	sort.Slice(m, func(a, b int) bool {
 		if m[a].Created != m[b].Created {
 			return m[a].Created < m[b].Created
 		}
+		if m[a].PacketID != m[b].PacketID {
+			return m[a].PacketID < m[b].PacketID
+		}
 		// Created is a unixtime with one-second resolution, so messages
 		// published in the same second tie and the map order above is
-		// randomised. Packet ids ascend, are unique and survive resend and
-		// session restore, so they make this a total order [MQTT-4.6.0-1].
-		return m[a].PacketID < m[b].PacketID
+		// randomised. Packet ids ascend and survive resend and session
+		// restore, but inbound and outbound entries can now share an id, so
+		// use the packet type as a final total-order tie-breaker [MQTT-4.6.0-1].
+		return m[a].FixedHeader.Type < m[b].FixedHeader.Type
 	})
 
 	return m
@@ -168,16 +216,44 @@ func (i *Inflight) MarkPublishSent(id uint16) {
 	}
 }
 
-// Delete removes an in-flight message from the map. Returns true if the message existed.
+// Delete removes an in-flight message from the maps. Returns true if a message existed.
 func (i *Inflight) Delete(id uint16) bool {
+	i.Lock()
+	defer i.Unlock()
+
+	_, okOut := i.internal[id]
+	_, okIn := i.inbound[id]
+	delete(i.internal, id)
+	delete(i.inbound, id)
+	delete(i.unsent, id)
+
+	return okOut || okIn
+}
+
+func (i *Inflight) deleteOutbound(id uint16) bool {
 	i.Lock()
 	defer i.Unlock()
 
 	_, ok := i.internal[id]
 	delete(i.internal, id)
 	delete(i.unsent, id)
-
 	return ok
+}
+
+func (i *Inflight) deleteInbound(id uint16) bool {
+	i.Lock()
+	defer i.Unlock()
+
+	_, ok := i.inbound[id]
+	delete(i.inbound, id)
+	return ok
+}
+
+func (i *Inflight) deletePacket(m packets.Packet) bool {
+	if isInboundAck(m) {
+		return i.deleteInbound(m.PacketID)
+	}
+	return i.deleteOutbound(m.PacketID)
 }
 
 // TakeRecieveQuota reduces the receive quota by 1.

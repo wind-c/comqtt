@@ -45,7 +45,11 @@ func retainedKey(topic string) string {
 
 // inflightKey returns a primary key for an inflight message.
 func inflightKey(cl *mqtt.Client, pk packets.Packet) string {
-	return storage.InflightKey + "_" + cl.ID + ":" + pk.FormatID()
+	dir := "out"
+	if pk.Mods.Inbound {
+		dir = "in"
+	}
+	return storage.InflightKey + "_" + cl.ID + ":" + dir + ":" + pk.FormatID()
 }
 
 // sysInfoKey returns a primary key for system info.
