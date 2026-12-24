@@ -236,7 +236,8 @@ func (cl *Client) WriteLoop() {
 				return
 			}
 
-			if err := cl.WritePacket(*pk); err != nil {
+			written, dropped, err := cl.writePacket(*pk)
+			if err != nil {
 				cl.ops.log.Error("failed publishing packet", "error", err, "client", cl.ID, "packet", pk)
 				if errors.Is(err, packets.ErrPacketTooLarge) {
 					// [MQTT-3.1.2-25] discard packets that exceed the client's
@@ -247,7 +248,9 @@ func (cl *Client) WriteLoop() {
 					cl.Stop(err)
 					return
 				}
-			} else if pk.FixedHeader.Type == packets.Publish {
+			} else if dropped {
+				cl.discardExpiredPublish(*pk, true)
+			} else if written && pk.FixedHeader.Type == packets.Publish {
 				cl.State.Inflight.MarkPublishSent(pk.PacketID)
 			}
 			atomic.AddInt32(&cl.State.outboundQty, -1)
@@ -369,7 +372,7 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 		}
 
 		cl.ops.hooks.OnQosPublish(cl, tk, tk.Created, 0)
-		err := cl.WritePacket(tk)
+		written, dropped, err := cl.writePacket(tk)
 		if err != nil {
 			if errors.Is(err, packets.ErrPacketTooLarge) {
 				// [MQTT-3.1.2-25] discard the oversized packet and continue
@@ -379,8 +382,12 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 			}
 			return err
 		}
+		if dropped {
+			cl.discardExpiredPublish(tk, false)
+			continue
+		}
 
-		if tk.FixedHeader.Type == packets.Publish {
+		if written && tk.FixedHeader.Type == packets.Publish {
 			cl.State.Inflight.MarkPublishSent(tk.PacketID) // [MQTT-3.3.1-1] [MQTT-3.3.1-3]
 			cl.State.Inflight.DecreaseSendQuota()
 		}
@@ -413,6 +420,22 @@ func (cl *Client) discardOversizedPacket(m packets.Packet, restoreSendQuota bool
 		return
 	}
 	tk.Mods.Inbound = isInboundAck(tk)
+	cl.ops.hooks.OnQosDropped(cl, tk)
+	atomic.AddInt64(&cl.ops.info.Inflight, -1)
+	if restoreSendQuota && tk.FixedHeader.Type == packets.Publish {
+		cl.State.Inflight.IncreaseSendQuota()
+	}
+}
+
+// discardExpiredPublish removes an expired outbound PUBLISH that was never
+// written to the connection and restores quota only when the caller had
+// already consumed a send slot for it.
+func (cl *Client) discardExpiredPublish(m packets.Packet, restoreSendQuota bool) {
+	tk, ok := cl.State.Inflight.getOutbound(m.PacketID)
+	if !ok || !cl.State.Inflight.deleteOutbound(tk.PacketID) {
+		return
+	}
+	tk.Mods.Inbound = false
 	cl.ops.hooks.OnQosDropped(cl, tk)
 	atomic.AddInt64(&cl.ops.info.Inflight, -1)
 	if restoreSendQuota && tk.FixedHeader.Type == packets.Publish {
@@ -662,16 +685,29 @@ func (cl *Client) ReadPacket(fh *packets.FixedHeader) (pk packets.Packet, err er
 
 // WritePacket encodes and writes a packet to the client.
 func (cl *Client) WritePacket(pk packets.Packet) error {
+	_, _, err := cl.writePacket(pk)
+	return err
+}
+
+func (cl *Client) writePacket(pk packets.Packet) (bool, bool, error) {
 	if cl.Closed() {
-		return ErrConnectionClosed
+		return false, false, ErrConnectionClosed
 	}
 
 	if cl.Net.Conn == nil {
-		return nil
+		return true, false, nil
 	}
 
 	if pk.Expiry > 0 {
-		pk.Properties.MessageExpiryInterval = uint32(pk.Expiry - time.Now().Unix()) // [MQTT-3.3.2-6]
+		remaining := pk.Expiry - time.Now().Unix()
+		if remaining <= 0 {
+			if pk.FixedHeader.Type == packets.Publish && pk.Properties.MessageExpiryInterval > 0 {
+				return false, true, nil
+			}
+			pk.Properties.MessageExpiryInterval = 0
+		} else {
+			pk.Properties.MessageExpiryInterval = uint32(remaining) // [MQTT-3.3.2-6]
+		}
 	}
 
 	pk.ProtocolVersion = cl.Properties.ProtocolVersion
@@ -726,11 +762,11 @@ func (cl *Client) WritePacket(pk packets.Packet) error {
 		err = fmt.Errorf("%w: %v", packets.ErrNoValidPacketAvailable, pk.FixedHeader.Type)
 	}
 	if err != nil {
-		return err
+		return false, false, err
 	}
 
 	if pk.Mods.MaxSize > 0 && uint32(buf.Len()) > pk.Mods.MaxSize {
-		return packets.ErrPacketTooLarge // [MQTT-3.1.2-24] [MQTT-3.1.2-25]
+		return false, false, packets.ErrPacketTooLarge // [MQTT-3.1.2-24] [MQTT-3.1.2-25]
 	}
 
 	nb := net.Buffers{buf.Bytes()}
@@ -740,7 +776,7 @@ func (cl *Client) WritePacket(pk packets.Packet) error {
 		return nb.WriteTo(cl.Net.Conn)
 	}()
 	if err != nil {
-		return err
+		return false, false, err
 	}
 
 	atomic.AddInt64(&cl.ops.info.BytesSent, n)
@@ -752,5 +788,5 @@ func (cl *Client) WritePacket(pk packets.Packet) error {
 
 	cl.ops.hooks.OnPacketSent(cl, pk, buf.Bytes())
 
-	return err
+	return true, false, nil
 }
