@@ -7,6 +7,7 @@ package mqtt
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,53 @@ func (h *capturingWillHook) packets() []packets.Packet {
 	out := make([]packets.Packet, len(h.sent))
 	copy(out, h.sent)
 	return out
+}
+
+type rejectPublishHook struct {
+	HookBase
+	err error
+}
+
+func (h *rejectPublishHook) ID() string { return "reject-publish" }
+
+func (h *rejectPublishHook) Provides(b byte) bool { return b == OnPublish }
+
+func (h *rejectPublishHook) OnPublish(cl *Client, pk packets.Packet) (packets.Packet, error) {
+	return pk, h.err
+}
+
+func TestOnPublishHookRejectionAckTypeByQoS(t *testing.T) {
+	tests := []struct {
+		name     string
+		pk       *packets.Packet
+		wantType byte
+	}{
+		{"qos1_puback", packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).Packet, packets.Puback},
+		{"qos2_pubrec", packets.TPacketData[packets.Publish].Get(packets.TPublishQos2).Packet, packets.Pubrec},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newServer()
+			require.NoError(t, s.AddHook(&rejectPublishHook{err: fmt.Errorf("rejected: %w", packets.ErrNotAuthorized)}, nil))
+			require.NoError(t, s.Serve())
+			defer s.Close()
+
+			cl, r, w := newTestClient()
+			cl.Properties.ProtocolVersion = 5
+			s.Clients.Add(cl)
+
+			go func() {
+				err := s.processPublish(cl, *tt.pk)
+				require.NoError(t, err)
+				_ = w.Close()
+			}()
+
+			buf, err := io.ReadAll(r)
+			require.NoError(t, err)
+			require.NotEmpty(t, buf)
+			require.Equal(t, tt.wantType, buf[0]>>4)
+		})
+	}
 }
 
 // #204/#205: expiring a session must discard its subscriptions and in-flight
