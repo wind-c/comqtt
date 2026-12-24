@@ -494,6 +494,32 @@ func (x *TopicsIndex) RetainMessage(pk packets.Packet) int64 {
 	return out
 }
 
+// DeleteRetainedIf atomically evaluates match against the current retained
+// packet for topic under the same synchronization boundary as RetainMessage.
+// It removes the entry from both Retained and the topic trie only if match
+// returns true, and reports whether an entry was actually deleted.
+func (x *TopicsIndex) DeleteRetainedIf(topic string, match func(packets.Packet) bool) bool {
+	x.root.Lock()
+	defer x.root.Unlock()
+
+	cur, ok := x.Retained.Get(topic)
+	if !ok || !match(cur) {
+		return false
+	}
+
+	if n := x.seek(topic, 0); n != nil {
+		n.Lock()
+		n.retainPath = ""
+		x.Retained.Delete(topic)
+		x.trim(n)
+		n.Unlock()
+	} else {
+		x.Retained.Delete(topic)
+	}
+
+	return true
+}
+
 // set creates a topic address in the index and returns the final particle.
 func (x *TopicsIndex) set(topic string, d int) *particle {
 	var key string
