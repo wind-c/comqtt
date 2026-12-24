@@ -838,6 +838,61 @@ func TestClientWritePacketInvalidPacket(t *testing.T) {
 	require.Error(t, err)
 }
 
+type blockingWriteConn struct {
+	net.Conn
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *blockingWriteConn) Write(p []byte) (int, error) {
+	c.once.Do(func() { close(c.entered) })
+	<-c.release
+	return c.Conn.Write(p)
+}
+
+func TestClientWritePacketDoesNotHoldClientLock(t *testing.T) {
+	conn := &blockingWriteConn{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	cl, r, _ := newTestClientConn(func(c net.Conn) net.Conn {
+		conn.Conn = c
+		return conn
+	})
+	defer cl.Stop(errClientStop)
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- cl.WritePacket(*pkTable[1].Packet)
+	}()
+	select {
+	case <-conn.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WritePacket did not start writing")
+	}
+
+	nextDone := make(chan error, 1)
+	go func() {
+		_, err := cl.NextPacketID()
+		nextDone <- err
+	}()
+	select {
+	case err := <-nextDone:
+		require.NoError(t, err)
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("NextPacketID blocked while WritePacket held the client lock")
+	}
+
+	_ = r.Close()
+	close(conn.release)
+	select {
+	case <-writeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WritePacket did not return after releasing the connection")
+	}
+}
+
 var (
 	pkTable = []packets.TPacketCase{
 		packets.TPacketData[packets.Connect].Get(packets.TConnectMqtt311),
