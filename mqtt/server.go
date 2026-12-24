@@ -989,12 +989,18 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 		return nil
 	} else if errors.Is(err, packets.CodeSuccessIgnore) {
 		pk.Ignore = true
-	} else if cl.Properties.ProtocolVersion == 5 && pk.FixedHeader.Qos > 0 && errors.As(err, new(packets.Code)) {
-		err = cl.WritePacket(s.buildAck(pk.PacketID, packets.Puback, 0, pk.Properties, err.(packets.Code)))
-		if err != nil {
-			return err
+	} else if cl.Properties.ProtocolVersion == 5 && pk.FixedHeader.Qos > 0 {
+		var code packets.Code
+		if errors.As(err, &code) {
+			ackType := packets.Puback
+			if pk.FixedHeader.Qos == 2 {
+				ackType = packets.Pubrec
+			}
+			if ackErr := cl.WritePacket(s.buildAck(pk.PacketID, ackType, 0, pk.Properties, code)); ackErr != nil {
+				return ackErr
+			}
+			return nil
 		}
-		return nil
 	}
 
 	if cl.Properties.ProtocolVersion == 5 && pk.FixedHeader.Retain && s.Options.Capabilities.RetainAvailable == 0 {
