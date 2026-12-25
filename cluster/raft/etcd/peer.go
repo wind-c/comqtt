@@ -322,10 +322,13 @@ func (p *Peer) serveChannels() {
 	defer ticker.Stop()
 
 	// send proposals over raft
+	// Read the channel fields here, not inside the goroutine: shutdown() sets
+	// them to nil when the event loop below returns, which can happen before
+	// the goroutine has started running.
+	proposeC := p.proposeC
+	confChangeC := p.confChangeC
 	go func() {
 		confChangeCount := uint64(0)
-		proposeC := p.proposeC
-		confChangeC := p.confChangeC
 
 		for proposeC != nil || confChangeC != nil {
 			select {
