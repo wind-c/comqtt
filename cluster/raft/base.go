@@ -24,6 +24,13 @@ type IPeer interface {
 	Stop()
 }
 
+// DeparturePeer reconciles a departed broker on the elected leader and can
+// confirm that both its registrations and membership have been removed.
+type DeparturePeer interface {
+	CleanupDeparture(nodeID string) error
+	DepartureComplete(nodeID string) bool
+}
+
 type data map[string][]string
 
 type KV struct {
@@ -108,6 +115,17 @@ func (k *KV) Del(key, value string) (empty bool) {
 		}
 	}
 	return
+}
+
+func (k *KV) HasValue(value string) bool {
+	k.RLock()
+	defer k.RUnlock()
+	for _, values := range k.data {
+		if utils.Contains(values, value) {
+			return true
+		}
+	}
+	return false
 }
 
 // DelByValue deletes the specified value from every key-value array, and

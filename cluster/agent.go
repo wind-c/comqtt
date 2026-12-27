@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/panjf2000/ants/v2"
 	"github.com/wind-c/comqtt/v2/cluster/discovery"
@@ -53,7 +55,10 @@ type Agent struct {
 	inPool            *ants.Pool
 	subTree           *topics.Index
 	raftPeer          raft.IPeer
+	raftMu            sync.RWMutex
+	nodesFileMu       sync.Mutex
 	raftNotifyCh      chan *message.Message
+	departureCh       chan string
 	inboundMsgCh      chan []byte
 	grpcMsgCh         chan *message.Message
 }
@@ -66,6 +71,7 @@ func NewAgent(conf *config.Cluster) *Agent {
 		Config:       conf,
 		subTree:      topics.New(),
 		raftNotifyCh: make(chan *message.Message, 1024),
+		departureCh:  make(chan string, 1024),
 		inboundMsgCh: make(chan []byte, 10240),
 		grpcMsgCh:    make(chan *message.Message, 10240),
 	}
@@ -260,26 +266,29 @@ func (a *Agent) raftApplyListener() {
 
 // send the message to the leader apply
 func (a *Agent) raftPropose(msg *message.Message) {
+	a.raftMu.RLock()
 	if a.raftPeer.IsApplyRight() {
 		err := a.raftPeer.Propose(msg)
+		a.raftMu.RUnlock()
 		OnApplyLog(a.GetLocalName(), msg.NodeID, msg.Type, msg.Payload, "raft apply log", err)
-	} else { //send to leader apply
-		_, leaderId := a.raftPeer.GetLeader()
-		if leaderId == "" {
-			if a.Config.GrpcEnable {
-				a.grpcClientManager.RaftApplyToOthers(msg)
-			} else {
-				a.membership.SendToOthers(msg.MsgpackBytes())
-			}
-			OnApplyLog("unknown", msg.NodeID, msg.Type, msg.Payload, "raft broadcast log", nil)
+		return
+	}
+	a.raftMu.RUnlock()
+	_, leaderId := a.raftPeer.GetLeader()
+	if leaderId == "" {
+		if a.Config.GrpcEnable {
+			a.grpcClientManager.RaftApplyToOthers(msg)
 		} else {
-			if a.Config.GrpcEnable {
-				a.grpcClientManager.RelayRaftApply(leaderId, msg)
-			} else {
-				a.membership.SendToNode(leaderId, msg.MsgpackBytes())
-			}
-			OnApplyLog(leaderId, msg.NodeID, msg.Type, msg.Payload, "raft forward log", nil)
+			a.membership.SendToOthers(msg.MsgpackBytes())
 		}
+		OnApplyLog("unknown", msg.NodeID, msg.Type, msg.Payload, "raft broadcast log", nil)
+	} else {
+		if a.Config.GrpcEnable {
+			a.grpcClientManager.RelayRaftApply(leaderId, msg)
+		} else {
+			a.membership.SendToNode(leaderId, msg.MsgpackBytes())
+		}
+		OnApplyLog(leaderId, msg.NodeID, msg.Type, msg.Payload, "raft forward log", nil)
 	}
 }
 
@@ -295,6 +304,8 @@ func (a *Agent) getPeersFile() string {
 }
 
 func (a *Agent) genNodesFile() {
+	a.nodesFileMu.Lock()
+	defer a.nodesFileMu.Unlock()
 	if err := discovery.GenNodesFile(a.getNodesFile(), a.membership.Members()); err != nil {
 		log.Error("gen nodes file", "error", err)
 	}
@@ -303,41 +314,102 @@ func (a *Agent) genNodesFile() {
 	}
 }
 
-// processNodeEvent handle events of node join and leave
+// processNodeEvent handles events and retries departures when a new leader is elected.
 func (a *Agent) processNodeEvent() {
+	pending := make(map[string]string)
+	lastForward := make(map[string]time.Time)
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		select {
 		case event := <-a.membership.EventChan():
-			var err error
-			prompt := "raft join"
+			if event == nil {
+				continue
+			}
 			nodeName := event.Name
 			addr := getRaftPeerAddr(&event.Member)
-			//addr := event.Addr
-			if event.Type == discovery.EventJoin {
-				if nodeName != a.GetLocalName() && a.raftPeer.IsApplyRight() {
-					err = a.raftPeer.Join(nodeName, addr)
-					prompt = "raft join"
+			if nodeName == a.GetLocalName() {
+				continue
+			}
+			switch event.Type {
+			case discovery.EventJoin:
+				delete(pending, nodeName)
+				delete(lastForward, nodeName)
+				a.raftMu.Lock()
+				if a.raftPeer.IsApplyRight() {
+					OnJoinLog(nodeName, addr, "raft join", a.raftPeer.Join(nodeName, addr))
 				}
-			} else if event.Type == discovery.EventLeave {
-				// the node's subscriptions stay in the store forever unless
-				// somebody removes them: publish a cleanup entry first so it
-				// lands in the log before the membership change.
-				lm := &message.Message{
-					Type:    message.NodeLeave,
-					NodeID:  a.GetLocalName(),
-					Payload: []byte(nodeName),
-				}
-				a.SubmitRaftTask(lm)
-				err = a.raftPeer.Leave(nodeName)
+				a.raftMu.Unlock()
+				go a.genNodesFile()
+			case discovery.EventLeave:
+				pending[nodeName] = addr
 				if a.Config.GrpcEnable {
 					a.grpcClientManager.RemoveGrpcClient(nodeName)
 				}
-				prompt = "raft leave"
-			} else {
-				prompt = "raft update"
+				go a.genNodesFile()
+			default:
+				OnJoinLog(nodeName, addr, "raft update", nil)
 			}
-			OnJoinLog(nodeName, addr, prompt, err)
-			go a.genNodesFile()
+		case nodeName := <-a.departureCh:
+			// A former follower's notification is only an intent. Never
+			// apply it as a log entry, and do not act on an alive node.
+			if nodeName != a.GetLocalName() && a.getNodeMember(nodeName) == nil {
+				pending[nodeName] = ""
+			}
+		case <-ticker.C:
+			for nodeName, addr := range pending {
+				select {
+				case <-a.ctx.Done():
+					return
+				default:
+				}
+				departurePeer, ok := a.raftPeer.(raft.DeparturePeer)
+				if !ok {
+					continue
+				}
+				if departurePeer.DepartureComplete(nodeName) {
+					delete(pending, nodeName)
+					delete(lastForward, nodeName)
+					go a.genNodesFile()
+					continue
+				}
+				if !a.raftPeer.IsApplyRight() {
+					// If only a follower received the leave event, send the intent to
+					// the current leader, without allowing a stale relayed cleanup.
+					_, leader := a.raftPeer.GetLeader()
+					if leader != "" && a.getNodeMember(nodeName) == nil && time.Since(lastForward[nodeName]) > time.Second {
+						lastForward[nodeName] = time.Now()
+						msg := &message.Message{Type: message.NodeLeave, NodeID: a.GetLocalName(), Payload: []byte(nodeName)}
+						a.raftPool.Submit(func() {
+							if a.Config.GrpcEnable {
+								a.grpcClientManager.RelayRaftApply(leader, msg)
+							} else {
+								a.membership.SendToNode(leader, msg.MsgpackBytes())
+							}
+						})
+					}
+					continue
+				}
+				// A join may supersede a leave before cleanup starts. Serialize the
+				// leader's registration proposals with its final membership check
+				// and cleanup, so a delayed intent cannot race a local re-registration.
+				if a.getNodeMember(nodeName) != nil {
+					continue
+				}
+				a.raftMu.Lock()
+				if a.getNodeMember(nodeName) == nil {
+					err := departurePeer.CleanupDeparture(nodeName)
+					OnJoinLog(nodeName, addr, "raft leave", err)
+					if err == nil && departurePeer.DepartureComplete(nodeName) {
+						delete(pending, nodeName)
+						delete(lastForward, nodeName)
+						go a.genNodesFile()
+					}
+				}
+				a.raftMu.Unlock()
+				// Keep the event loop responsive if several removals are pending.
+				break
+			}
 		case <-a.ctx.Done():
 			return
 		}
@@ -348,12 +420,22 @@ func (a *Agent) processRelayMsg(msg *message.Message) {
 	switch msg.Type {
 	case message.RaftJoin:
 		addr := string(msg.Payload)
+		a.raftMu.Lock()
 		err := a.raftPeer.Join(msg.NodeID, addr)
+		a.raftMu.Unlock()
 		OnJoinLog(msg.NodeID, addr, "raft join", err)
 	case packets.Subscribe, packets.Unsubscribe:
 		a.raftPropose(msg)
 	case message.NodeLeave:
-		a.raftPropose(msg)
+		// Only the elected leader reconciles departures, and it checks its own
+		// discovery view before doing so. A delayed remote cleanup is an intent.
+		if len(msg.Payload) > 0 {
+			select {
+			case a.departureCh <- string(msg.Payload):
+			default:
+				log.Warn("departure intent queue is full")
+			}
+		}
 	case packets.Publish:
 		pk := packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish}}
 		pk.ProtocolVersion = msg.ProtocolVersion
@@ -361,7 +443,7 @@ func (a *Agent) processRelayMsg(msg *message.Message) {
 		if err := a.readFixedHeader(msg.Payload, &pk.FixedHeader); err != nil {
 			return
 		}
-		offset := len(msg.Payload) - pk.FixedHeader.Remaining          // Unpack fixedheader.
+		offset := len(msg.Payload) - pk.FixedHeader.Remaining // Unpack fixedheader.
 		if offset < 0 {
 			// The peer declared a body longer than the payload it sent, so
 			// there is nothing to unpack.

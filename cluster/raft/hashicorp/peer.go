@@ -308,6 +308,34 @@ func (p *Peer) Leave(nodeId string) error {
 	return nil
 }
 
+func (p *Peer) DepartureComplete(nodeID string) bool {
+	cf := p.raft.GetConfiguration()
+	if cf.Error() != nil {
+		return false
+	}
+	for _, server := range cf.Configuration().Servers {
+		if server.ID == raft.ServerID(nodeID) {
+			return false
+		}
+	}
+	return !p.fsm.HasValue(nodeID)
+}
+
+func (p *Peer) CleanupDeparture(nodeID string) error {
+	if !p.IsApplyRight() {
+		return raft.ErrNotLeader
+	}
+	if p.fsm.HasValue(nodeID) {
+		if err := p.Propose(&message.Message{Type: message.NodeLeave, NodeID: string(p.config.LocalID), Payload: []byte(nodeID)}); err != nil {
+			return err
+		}
+	}
+	if !p.IsApplyRight() {
+		return raft.ErrNotLeader
+	}
+	return p.Leave(nodeID)
+}
+
 func (p *Peer) snapshot() error {
 	f := p.raft.Snapshot()
 	return f.Error()
