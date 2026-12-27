@@ -225,7 +225,7 @@ func (p *Peer) Lookup(key string) []string {
 	return p.fsm.Lookup(key)
 }
 
-func (p *Peer) DelByNode(node string) int {
+func (p *Peer) DelByNode(node string) []string {
 	return p.fsm.DelByNode(node)
 }
 

@@ -52,8 +52,21 @@ func (s *KVStore) Lookup(key string) []string {
 	return s.Get(key)
 }
 
-func (s *KVStore) DelByNode(node string) int {
+func (s *KVStore) DelByNode(node string) []string {
 	return s.DelByValue(node)
+}
+
+// notify hands a message to the mirror listener without blocking commit
+// processing; a stalled listener must not wedge raft.
+func (s *KVStore) notify(msg *message.Message) {
+	if s.notifyCh == nil {
+		return
+	}
+	select {
+	case s.notifyCh <- msg:
+	default:
+		log.Warn("notify channel full, dropping notification")
+	}
 }
 
 func (s *KVStore) GetErrorC(key, value string) <-chan error {
@@ -88,6 +101,19 @@ func (s *KVStore) readCommits() {
 				deliverable = s.Add(filter, msg.NodeID)
 			} else if msg.Type == packets.Unsubscribe {
 				deliverable = s.Del(filter, msg.NodeID)
+			} else if msg.Type == message.NodeLeave {
+				// the node is gone: drop its registrations from every
+				// filter, and tell the mirrors to forget any filter that
+				// ended up with no nodes at all.
+				log.Info("raft apply", "from", msg.NodeID, "node", filter, "type", msg.Type)
+				for _, removed := range s.DelByNode(filter) {
+					s.notify(&message.Message{
+						Type:    packets.Unsubscribe,
+						NodeID:  filter,
+						Payload: []byte(removed),
+					})
+				}
+				continue
 			} else {
 				continue
 			}

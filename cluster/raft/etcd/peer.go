@@ -196,7 +196,7 @@ func (p *Peer) Lookup(key string) []string {
 	return rs
 }
 
-func (p *Peer) DelByNode(node string) int {
+func (p *Peer) DelByNode(node string) []string {
 	return p.kvStore.DelByNode(node)
 }
 

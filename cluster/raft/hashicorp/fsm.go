@@ -41,6 +41,19 @@ func (f *Fsm) Apply(l *raft.Log) interface{} {
 		deliverable = f.Add(filter, msg.NodeID)
 	} else if msg.Type == packets.Unsubscribe {
 		deliverable = f.Del(filter, msg.NodeID)
+	} else if msg.Type == message.NodeLeave {
+		// the node is gone: drop its registrations from every filter. Any
+		// filter left without a node must also be forgotten by the mirrors,
+		// so emit one unsubscribe notification per emptied filter.
+		log.Info("raft apply", "from", msg.NodeID, "node", filter, "type", msg.Type)
+		for _, removed := range f.DelByNode(filter) {
+			f.notify(message.Message{
+				Type:    packets.Unsubscribe,
+				NodeID:  filter,
+				Payload: []byte(removed),
+			})
+		}
+		return nil
 	} else {
 		return nil
 	}
@@ -60,7 +73,19 @@ func (f *Fsm) Lookup(key string) []string {
 	return f.Get(key)
 }
 
-func (f *Fsm) DelByNode(node string) int {
+// notify hands a message to the mirror listener without blocking raft apply.
+func (f *Fsm) notify(msg message.Message) {
+	if f.notifyCh == nil {
+		return
+	}
+	select {
+	case f.notifyCh <- &msg:
+	default: // channel is full, drop notification but do not block Raft
+		log.Warn("notify channel full, dropping notification")
+	}
+}
+
+func (f *Fsm) DelByNode(node string) []string {
 	return f.DelByValue(node)
 }
 

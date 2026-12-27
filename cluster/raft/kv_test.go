@@ -101,8 +101,8 @@ func TestKV_DelByValue(t *testing.T) {
 	kv.Add("key1", "value1")
 	kv.Add("key2", "value1")
 	kv.Add("key3", "value1")
-	c := kv.DelByValue("value1")
-	require.Equal(t, 3, c)
+	removed := kv.DelByValue("value1")
+	require.ElementsMatch(t, []string{"key1", "key2", "key3"}, removed)
 	vs := kv.Get("key1")
 	require.Empty(t, nil, vs)
 	ln := len(kv.data)
@@ -110,9 +110,21 @@ func TestKV_DelByValue(t *testing.T) {
 
 	kv.Add("key4", "value4")
 	kv.Add("key5", "value5")
-	kv.DelByValue("value4")
+	removed = kv.DelByValue("value4")
+	require.Equal(t, []string{"key4"}, removed)
 	ln = len(kv.data)
 	require.Equal(t, 1, ln)
 	vs = kv.Get("key5")
 	require.EqualValues(t, []string{"value5"}, vs)
+
+	// a value shared with a surviving registration only removes itself;
+	// the key-value pair stays behind
+	kv.Add("key6", "value6")
+	kv.Add("key6", "value7")
+	removed = kv.DelByValue("value6")
+	require.Empty(t, removed)
+	require.EqualValues(t, []string{"value7"}, kv.Get("key6"))
+
+	// empty value is a no-op
+	require.Nil(t, kv.DelByValue(""))
 }

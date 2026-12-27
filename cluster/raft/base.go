@@ -110,26 +110,26 @@ func (k *KV) Del(key, value string) (empty bool) {
 	return
 }
 
-// DelByValue delete the specified value from the key-values array
-// and delete the key-value pair if the key-values array is empty
-func (k *KV) DelByValue(value string) int {
+// DelByValue deletes the specified value from every key-value array, and
+// deletes the key-value pair entirely if the array becomes empty. It returns
+// the keys whose pairs were deleted.
+func (k *KV) DelByValue(value string) (removed []string) {
 	k.Lock()
 	defer k.Unlock()
-	c := 0
 	if value == "" {
-		return c
+		return nil
 	}
 
 	for f, vs := range k.data {
 		for i, v := range vs {
 			if v == value {
 				k.data[f] = append(vs[:i], vs[i+1:]...)
-				c++
 			}
 		}
 		if len(k.data[f]) == 0 {
 			delete(k.data, f)
+			removed = append(removed, f)
 		}
 	}
-	return c
+	return
 }

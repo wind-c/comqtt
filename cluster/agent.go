@@ -319,6 +319,15 @@ func (a *Agent) processNodeEvent() {
 					prompt = "raft join"
 				}
 			} else if event.Type == discovery.EventLeave {
+				// the node's subscriptions stay in the store forever unless
+				// somebody removes them: publish a cleanup entry first so it
+				// lands in the log before the membership change.
+				lm := &message.Message{
+					Type:    message.NodeLeave,
+					NodeID:  a.GetLocalName(),
+					Payload: []byte(nodeName),
+				}
+				a.SubmitRaftTask(lm)
 				err = a.raftPeer.Leave(nodeName)
 				if a.Config.GrpcEnable {
 					a.grpcClientManager.RemoveGrpcClient(nodeName)
@@ -342,6 +351,8 @@ func (a *Agent) processRelayMsg(msg *message.Message) {
 		err := a.raftPeer.Join(msg.NodeID, addr)
 		OnJoinLog(msg.NodeID, addr, "raft join", err)
 	case packets.Subscribe, packets.Unsubscribe:
+		a.raftPropose(msg)
+	case message.NodeLeave:
 		a.raftPropose(msg)
 	case packets.Publish:
 		pk := packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish}}
