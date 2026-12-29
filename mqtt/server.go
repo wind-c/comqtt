@@ -1033,7 +1033,7 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 	}
 
 	err = cl.WritePacket(ack)
-	if err != nil {
+	if err != nil && pk.FixedHeader.Qos != 2 {
 		return err
 	}
 
@@ -1045,10 +1045,12 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 		s.hooks.OnQosComplete(cl, ack)
 	}
 
+	// QoS 2 state is already recorded: publish even if PUBREC could not be written,
+	// otherwise a retransmission would be acknowledged without delivery.
 	s.publishToSubscribers(pk)
 	s.hooks.OnPublished(cl, pk)
 
-	return nil
+	return err
 }
 
 // retainMessage adds a message to a topic, and if a persistent store is provided,

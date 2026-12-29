@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -370,4 +371,102 @@ func TestQosHookDirectionMarkers(t *testing.T) {
 			{kind: OnQosDropped, typ: packets.Pubrec, inbound: false},
 		}, hook.take())
 	})
+}
+
+func TestQoS2RetryAfterPubrecWrite(t *testing.T) {
+	cases := []struct {
+		name string
+		id   uint16
+		fail bool
+	}{
+		{"write fails, first id", 1, true},
+		{"write fails, middle id", 32768, true},
+		{"write fails, last id", 65535, true},
+		{"pubrec written before disconnect", 7, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newServer()
+			hook := new(publishCountHook)
+			require.NoError(t, s.AddHook(hook, nil))
+
+			sub, subReader, _ := newTestClient()
+			defer sub.Stop(nil)
+			defer subReader.Close()
+			sub.ID = "subscriber"
+			s.Clients.Add(sub)
+			s.Topics.Subscribe(sub.ID, packets.Subscription{Filter: "qos/retry", Qos: 1})
+			deliveries := startDrainReader(t, subReader)
+
+			pub, pubReader, pubWriter := newTestClient()
+			defer pub.Stop(nil)
+			defer pubReader.Close()
+			pub.Properties.ProtocolVersion = 5
+			s.Clients.Add(pub)
+
+			pk := packets.Packet{
+				FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 2},
+				PacketID:    tc.id,
+				TopicName:   "qos/retry",
+				Payload:     []byte("delivery-246"),
+			}
+			if tc.fail {
+				require.NoError(t, pubWriter.Close())
+			} else {
+				go io.Copy(io.Discard, pubReader)
+			}
+			err := s.processPublish(pub, pk)
+			if tc.fail {
+				require.ErrorIs(t, err, io.ErrClosedPipe)
+			} else {
+				require.NoError(t, err)
+			}
+			pub.Stop(nil)
+
+			resumed, resumedReader, _ := newTestClient()
+			defer resumed.Stop(nil)
+			defer resumedReader.Close()
+			resumed.Properties.ProtocolVersion = 5
+			require.True(t, s.inheritClientSession(packets.Packet{
+				Connect: packets.ConnectParams{ClientIdentifier: pub.ID},
+			}, resumed))
+			acks := startDrainReader(t, resumedReader)
+
+			dup := pk
+			dup.FixedHeader.Dup = true
+			require.NoError(t, s.processPublish(resumed, dup))
+			require.Equal(t, []byte{packets.Pubrec << 4, 2, byte(tc.id >> 8), byte(tc.id)}, <-acks)
+			require.NoError(t, s.processPubrel(resumed, packets.Packet{
+				FixedHeader: packets.FixedHeader{Type: packets.Pubrel}, PacketID: tc.id,
+			}))
+			require.Equal(t, []byte{packets.Pubcomp << 4, 2, byte(tc.id >> 8), byte(tc.id)}, <-acks)
+
+			select {
+			case b := <-deliveries:
+				require.Contains(t, string(b), "delivery-246")
+			case <-time.After(2 * time.Second):
+				t.Fatal("subscriber did not receive the publish")
+			}
+			require.Equal(t, int32(1), hook.n.Load(), "retry must not publish twice")
+			_, ok := resumed.State.Inflight.getInbound(tc.id)
+			require.False(t, ok, "PUBREL must finish the inbound flow")
+		})
+	}
+}
+
+func TestQoS1AckWriteFailureStillReturnsWithoutPublishing(t *testing.T) {
+	s := newServer()
+	hook := new(publishCountHook)
+	require.NoError(t, s.AddHook(hook, nil))
+	pub, reader, writer := newTestClient()
+	defer pub.Stop(nil)
+	defer reader.Close()
+	require.NoError(t, writer.Close())
+	err := s.processPublish(pub, packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+		PacketID: 1, TopicName: "qos/retry", Payload: []byte("not delivered"),
+	})
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Equal(t, int32(0), hook.n.Load())
 }
