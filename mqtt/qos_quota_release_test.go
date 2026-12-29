@@ -211,9 +211,12 @@ func TestQueuedPublishExpiryDoesNotReleaseSendQuota(t *testing.T) {
 		}
 	}
 
-	_, err := s.publishToClient(cl, sub, mk("one"))
+	out1, err := s.publishToClient(cl, sub, mk("one"))
 	require.NoError(t, err)
 	require.Contains(t, string(<-recv), "one")
+	require.Eventually(t, func() bool {
+		return !cl.State.Inflight.IsUnsent(out1.PacketID)
+	}, 2*time.Second, time.Millisecond, "first publish must be marked sent before expiry sweep")
 	require.Equal(t, int32(0), atomic.LoadInt32(&cl.State.Inflight.sendQuota))
 
 	// Quota is exhausted, so this PUBLISH is queued without consuming a slot.
