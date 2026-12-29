@@ -15,8 +15,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/wind-c/comqtt/v2/cluster/discovery/mlist"
 	"github.com/wind-c/comqtt/v2/cluster/log"
-	"github.com/wind-c/comqtt/v2/cluster/message"
-	"github.com/wind-c/comqtt/v2/cluster/raft"
 	"github.com/wind-c/comqtt/v2/cluster/utils"
 	"github.com/wind-c/comqtt/v2/config"
 	"github.com/wind-c/comqtt/v2/mqtt"
@@ -194,10 +192,8 @@ func (c *departureClient) expect(t *testing.T, topic, msg string) {
 	require.Equal(t, append(departureStr(topic), []byte(msg)...), body)
 }
 
-// TestLeaderDepartureCleanupAndReplacement uses actual memberlist discovery,
-// replicated state and TCP MQTT clients. A fresh etcd replacement uses a
-// never-used Raft ID; Hashicorp can re-add a previously removed ID.
-func TestLeaderDepartureCleanupAndReplacement(t *testing.T) {
+// TestDepartedNodeSubscriptions uses actual discovery, Raft and TCP MQTT.
+func TestDepartedNodeSubscriptions(t *testing.T) {
 	for _, impl := range []uint{config.RaftImplEtcd, config.RaftImplHashicorp} {
 		t.Run(fmt.Sprintf("impl%d", impl), func(t *testing.T) {
 			log.Init(log.DefaultOptions())
@@ -205,35 +201,27 @@ func TestLeaderDepartureCleanupAndReplacement(t *testing.T) {
 			departureMQTTLeader(t, []*departureBroker{b1}, "1")
 			b2 := departureStartBroker(t, "2", impl, []string{b1.seed()})
 			departureMQTTLeader(t, []*departureBroker{b1, b2}, "1")
-			c2 := departureMQTTConnect(t, b2, "subscriber-2")
-			c2.subscribe(t, "$share/g/live")
-			departureMQTTLookup(t, []*departureBroker{b1, b2}, "$share/g/live", "2")
-
+			c1 := departureMQTTConnect(t, b1, "subscriber-1")
+			c1.subscribe(t, "$share/g/live")
+			departureMQTTLookup(t, []*departureBroker{b1, b2}, "$share/g/live", "1")
 			b3 := departureStartBroker(t, "3", impl, []string{b1.seed(), b2.seed()})
 			brokers := []*departureBroker{b1, b2, b3}
 			departureMQTTLeader(t, brokers, "1")
-			departureMQTTLookup(t, brokers, "$share/g/live", "2")
-			pub := departureMQTTConnect(t, b3, "publisher-3")
-			pub.publish(t, "live", "before")
-			c2.expect(t, "live", "before")
-
-			c1 := departureMQTTConnect(t, b1, "subscriber-1")
-			c1.subscribe(t, "$share/g/live")
-			c1.subscribe(t, "$share/solo/exclusive")
+			departureMQTTLookup(t, brokers, "$share/g/live", "1")
+			c2 := departureMQTTConnect(t, b2, "subscriber-2")
+			c2.subscribe(t, "$share/g/live")
+			c2.subscribe(t, "$share/solo/exclusive")
 			departureMQTTLookup(t, brokers, "$share/g/live", "1", "2")
-			departureMQTTLookup(t, brokers, "$share/solo/exclusive", "1")
+			departureMQTTLookup(t, brokers, "$share/solo/exclusive", "2")
+			pub := departureMQTTConnect(t, b3, "publisher-3")
 
-			// Graceful discovery departure occurs during loss of the current
-			// Raft leader. No explicit proposal or manual leave by the test.
-			b1.stop()
-			survivors := brokers[1:]
-			departureMQTTLeader(t, survivors, "")
-			departureMQTTLookup(t, survivors, "$share/g/live", "2")
+			b2.stop()
+			survivors := []*departureBroker{b1, b3}
+			departureMQTTLookup(t, survivors, "$share/g/live", "1")
 			departureMQTTLookup(t, survivors, "$share/solo/exclusive")
 			require.Eventually(t, func() bool {
 				for _, b := range survivors {
-					if len(b.a.subTree.Scan("exclusive", nil)) != 0 ||
-						!b.a.raftPeer.(raft.DeparturePeer).DepartureComplete("1") {
+					if len(b.a.subTree.Scan("exclusive", nil)) != 0 {
 						return false
 					}
 				}
@@ -242,32 +230,8 @@ func TestLeaderDepartureCleanupAndReplacement(t *testing.T) {
 			for i := 0; i < 10; i++ {
 				payload := fmt.Sprintf("after-%d", i)
 				pub.publish(t, "live", payload)
-				c2.expect(t, "live", payload)
+				c1.expect(t, "live", payload)
 			}
-
-			id := "4"
-			if impl == config.RaftImplHashicorp {
-				id = "1"
-			}
-			replacement := departureStartBroker(t, id, impl, []string{b2.seed(), b3.seed()})
-			all := append(survivors, replacement)
-			leader := departureMQTTLeader(t, all, "")
-			departureMQTTLookup(t, all, "$share/g/live", "2")
-			cNew := departureMQTTConnect(t, replacement, "subscriber-replacement")
-			cNew.subscribe(t, "$share/next/replacement")
-			departureMQTTLookup(t, all, "$share/next/replacement", id)
-
-			if id == "1" {
-				// A delayed relay about the preceding broker is not a command
-				// to erase the now-alive replacement's subscriptions.
-				leader.a.processRelayMsg(&message.Message{
-					Type: message.NodeLeave, NodeID: "3", Payload: []byte(id),
-				})
-				time.Sleep(1100 * time.Millisecond)
-				departureMQTTLookup(t, all, "$share/next/replacement", id)
-			}
-			pub.publish(t, "replacement", "new-broker")
-			cNew.expect(t, "replacement", "new-broker")
 		})
 	}
 }

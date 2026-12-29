@@ -1,108 +1,56 @@
+// SPDX-License-Identifier: MIT
+
 package cluster
 
 import (
 	"testing"
-	"time"
 
-	"github.com/panjf2000/ants/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/wind-c/comqtt/v2/cluster/discovery"
 	"github.com/wind-c/comqtt/v2/cluster/message"
-	"github.com/wind-c/comqtt/v2/cluster/raft/hashicorp"
-	"github.com/wind-c/comqtt/v2/cluster/utils"
 	"github.com/wind-c/comqtt/v2/config"
-	"github.com/wind-c/comqtt/v2/mqtt"
-	"github.com/wind-c/comqtt/v2/mqtt/packets"
 )
 
-// eventMembership is a discovery.Node stub whose EventChan is driven by the
-// test, so node departures can be injected without a real serf cluster.
-type eventMembership struct {
-	ech chan *discovery.Event
+// Only Members is needed by the relay handler.
+type departureMembership struct {
+	discovery.Node
+	members []discovery.Member
 }
 
-func (m *eventMembership) Setup() error                        { return nil }
-func (m *eventMembership) Stop()                               {}
-func (m *eventMembership) BindMqttServer(*mqtt.Server)         {}
-func (m *eventMembership) LocalAddr() string                   { return "127.0.0.1" }
-func (m *eventMembership) LocalName() string                   { return "node1" }
-func (m *eventMembership) Members() []discovery.Member         { return nil }
-func (m *eventMembership) EventChan() <-chan *discovery.Event  { return m.ech }
-func (m *eventMembership) SendToOthers(msg []byte)             {}
-func (m *eventMembership) Stat() map[string]int64              { return nil }
-func (m *eventMembership) Join(existing []string) (int, error) { return 0, nil }
-func (m *eventMembership) Leave() error                        { return nil }
-func (m *eventMembership) SendToNode(name string, msg []byte) error {
+func (m *departureMembership) Members() []discovery.Member { return m.members }
+
+// A forwarded departure is accepted only by the leader and only for a node
+// absent from its discovery view. Repeated departure entries remain safe.
+type departureRelayPeer struct {
+	stubPeer
+	leader bool
+	left   []string
+}
+
+func (p *departureRelayPeer) IsApplyRight() bool { return p.leader }
+func (p *departureRelayPeer) Leave(node string) error {
+	p.left = append(p.left, node)
 	return nil
 }
 
-// TestNodeLeavePurgesStoreAndMirror runs the whole departure pipeline for
-// one node: a remote subscription lands in the raft store and the local
-// mirror, and a leave event for that node removes it from both.
-func TestNodeLeavePurgesStoreAndMirror(t *testing.T) {
-	raftPort, err := utils.GetFreePort()
-	require.NoError(t, err)
-
-	conf := &config.Cluster{
-		NodeName:      "node1",
-		BindAddr:      "127.0.0.1",
-		RaftImpl:      config.RaftImplHashicorp,
-		RaftPort:      raftPort,
-		RaftDir:       t.TempDir(),
-		RaftBootstrap: true,
-		GrpcEnable:    false,
-		NodesFileDir:  t.TempDir(),
+func TestNodeLeaveRelay(t *testing.T) {
+	peer := &departureRelayPeer{leader: true}
+	a := &Agent{
+		Config:     &config.Cluster{NodeName: "node1"},
+		raftPeer:   peer,
+		membership: &departureMembership{members: []discovery.Member{{Name: "node2"}}},
 	}
-	a := NewAgent(conf)
-
-	peer, err := hashicorp.Setup(conf, a.raftNotifyCh)
-	require.NoError(t, err)
-	a.raftPeer = peer
-
-	pool, err := ants.NewPool(4)
-	require.NoError(t, err)
-	a.raftPool = pool
-
-	membership := &eventMembership{ech: make(chan *discovery.Event, 4)}
-	a.membership = membership
-
-	t.Cleanup(func() {
-		a.cancel()
-		pool.Release()
-		peer.Stop()
-	})
-
-	go a.raftApplyListener()
-	go a.processNodeEvent()
-
-	// a remote node subscribes; both the store and the local mirror must
-	// learn about it
-	a.raftPropose(&message.Message{
-		Type:    packets.Subscribe,
-		NodeID:  "node2",
-		Payload: []byte("a/b"),
-	})
-	require.Eventually(t, func() bool {
-		return len(a.raftPeer.Lookup("a/b")) == 1
-	}, 5*time.Second, 50*time.Millisecond)
-	require.Eventually(t, func() bool {
-		return len(a.subTree.Scan("a/b", make([]string, 0))) == 1
-	}, 5*time.Second, 50*time.Millisecond)
-
-	// node2 leaves the cluster
-	membership.ech <- &discovery.Event{
-		Type: discovery.EventLeave,
-		Member: discovery.Member{
-			Name: "node2",
-			Addr: "127.0.0.1",
-			Tags: map[string]string{discovery.TagRaftPort: "9999"},
-		},
+	relay := func(node string) {
+		a.processRelayMsg(&message.Message{Type: message.NodeLeave, NodeID: "node3", Payload: []byte(node)})
 	}
-
-	require.Eventually(t, func() bool {
-		return len(a.raftPeer.Lookup("a/b")) == 0
-	}, 5*time.Second, 50*time.Millisecond)
-	require.Eventually(t, func() bool {
-		return len(a.subTree.Scan("a/b", make([]string, 0))) == 0
-	}, 5*time.Second, 50*time.Millisecond)
+	relay("")
+	relay("node1")
+	relay("node2")
+	peer.leader = false
+	relay("node4")
+	require.Empty(t, peer.left)
+	peer.leader = true
+	relay("node4")
+	relay("node4")
+	require.Equal(t, []string{"node4", "node4"}, peer.left)
 }

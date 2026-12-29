@@ -989,12 +989,18 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 		return nil
 	} else if errors.Is(err, packets.CodeSuccessIgnore) {
 		pk.Ignore = true
-	} else if cl.Properties.ProtocolVersion == 5 && pk.FixedHeader.Qos > 0 && errors.As(err, new(packets.Code)) {
-		err = cl.WritePacket(s.buildAck(pk.PacketID, packets.Puback, 0, pk.Properties, err.(packets.Code)))
-		if err != nil {
-			return err
+	} else if cl.Properties.ProtocolVersion == 5 && pk.FixedHeader.Qos > 0 {
+		var code packets.Code
+		if errors.As(err, &code) {
+			ackType := packets.Puback
+			if pk.FixedHeader.Qos == 2 {
+				ackType = packets.Pubrec
+			}
+			if ackErr := cl.WritePacket(s.buildAck(pk.PacketID, ackType, 0, pk.Properties, code)); ackErr != nil {
+				return ackErr
+			}
+			return nil
 		}
-		return nil
 	}
 
 	if cl.Properties.ProtocolVersion == 5 && pk.FixedHeader.Retain && s.Options.Capabilities.RetainAvailable == 0 {
@@ -1027,7 +1033,7 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 	}
 
 	err = cl.WritePacket(ack)
-	if err != nil {
+	if err != nil && pk.FixedHeader.Qos != 2 {
 		return err
 	}
 
@@ -1039,10 +1045,12 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 		s.hooks.OnQosComplete(cl, ack)
 	}
 
+	// QoS 2 state is already recorded: publish even if PUBREC could not be written,
+	// otherwise a retransmission would be acknowledged without delivery.
 	s.publishToSubscribers(pk)
 	s.hooks.OnPublished(cl, pk)
 
-	return nil
+	return err
 }
 
 // retainMessage adds a message to a topic, and if a persistent store is provided,

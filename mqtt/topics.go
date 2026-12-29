@@ -563,6 +563,14 @@ func (x *TopicsIndex) scanMessages(filter string, d int, n *particle, pks []pack
 	}
 
 	key, hasNext := isolateParticle(filter, d)
+	if key == "#" && d > 0 {
+		// A trailing /# also matches the topic at the current level.
+		if path := n.getRetainPath(); path != "" {
+			if pk, ok := x.Retained.Get(path); ok {
+				pks = append(pks, pk)
+			}
+		}
+	}
 	if key == "+" || key == "#" || d == -1 {
 		for _, adjacent := range n.particles.getAll() {
 			if d == 0 && adjacent.key == SysPrefix {
@@ -577,7 +585,9 @@ func (x *TopicsIndex) scanMessages(filter string, d int, n *particle, pks []pack
 				}
 			}
 
-			if hasNext || (d >= 0 && key == "#") {
+			if key == "#" || d == -1 {
+				pks = x.scanMessages(filter, -1, adjacent, pks)
+			} else if hasNext {
 				pks = x.scanMessages(filter, d+1, adjacent, pks)
 			}
 		}
@@ -631,7 +641,7 @@ func (x *TopicsIndex) scanSubscribers(topic string, d int, n *particle, subs *Su
 				if wild := particle.particles.get("#"); wild != nil && partKey != "+" {
 					x.gatherSubscriptions(topic, wild, subs) // also match any subs where filter/# is filter as per 4.7.1.2
 					x.gatherSharedSubscriptions(wild, subs)
-					x.gatherInlineSubscriptions(particle, subs)
+					x.gatherInlineSubscriptions(wild, subs)
 				}
 			}
 		}

@@ -290,6 +290,14 @@ func (p *Peer) Leave(nodeId string) error {
 		return nil
 	}
 
+	// Commit the subscription cleanup before changing the voter set.
+	// A node that never registered a filter needs no additional log entry.
+	if p.fsm.HasValue(nodeId) {
+		if err := p.Propose(&message.Message{Type: message.NodeLeave, NodeID: string(p.config.LocalID), Payload: []byte(nodeId)}); err != nil {
+			return err
+		}
+	}
+
 	cf := p.raft.GetConfiguration()
 	if err := cf.Error(); err != nil {
 		return errors.New("failed to get raft configuration")
@@ -306,34 +314,6 @@ func (p *Peer) Leave(nodeId string) error {
 	}
 
 	return nil
-}
-
-func (p *Peer) DepartureComplete(nodeID string) bool {
-	cf := p.raft.GetConfiguration()
-	if cf.Error() != nil {
-		return false
-	}
-	for _, server := range cf.Configuration().Servers {
-		if server.ID == raft.ServerID(nodeID) {
-			return false
-		}
-	}
-	return !p.fsm.HasValue(nodeID)
-}
-
-func (p *Peer) CleanupDeparture(nodeID string) error {
-	if !p.IsApplyRight() {
-		return raft.ErrNotLeader
-	}
-	if p.fsm.HasValue(nodeID) {
-		if err := p.Propose(&message.Message{Type: message.NodeLeave, NodeID: string(p.config.LocalID), Payload: []byte(nodeID)}); err != nil {
-			return err
-		}
-	}
-	if !p.IsApplyRight() {
-		return raft.ErrNotLeader
-	}
-	return p.Leave(nodeID)
 }
 
 func (p *Peer) snapshot() error {

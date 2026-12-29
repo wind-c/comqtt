@@ -53,9 +53,8 @@ type Peer struct {
 
 	id          uint64   // client ID for raft session
 	peers       []string // raft peer URLs
-	localURLs   types.URLs
-	walDir      string // path to WAL directory
-	snapDir     string // path to snapshot directory
+	walDir      string   // path to WAL directory
+	snapDir     string   // path to snapshot directory
 	getSnapshot func() ([]byte, error)
 
 	confState     raftpb.ConfState
@@ -68,8 +67,6 @@ type Peer struct {
 
 	snapshotter      *snap.Snapshotter
 	snapshotterReady chan *snap.Snapshotter // signals when snapshotter is ready
-	storeReadyC      chan struct{}
-	readyC           chan struct{}
 
 	snapCount uint64
 
@@ -96,15 +93,6 @@ func Setup(conf *config.Cluster, notifyCh chan<- *message.Message) (*Peer, error
 		return nil, ErrInvalidID
 	}
 
-	advertiseAddr := conf.AdvertiseAddr
-	if advertiseAddr == "" {
-		advertiseAddr = conf.BindAddr
-	}
-	localURLs, err := types.NewURLs([]string{"http://" + net.JoinHostPort(advertiseAddr, strconv.Itoa(conf.RaftPort))})
-	if err != nil {
-		return nil, fmt.Errorf("invalid local raft peer URL: %w", err)
-	}
-
 	peer := &Peer{
 		conf:             conf,
 		proposeC:         make(chan *message.Message),
@@ -113,13 +101,10 @@ func Setup(conf *config.Cluster, notifyCh chan<- *message.Message) (*Peer, error
 		errorC:           make(chan error),
 		id:               uint64(id),
 		peers:            genPeers(conf),
-		localURLs:        localURLs,
 		walDir:           fmt.Sprintf("%v-%d", conf.RaftDir, id),
 		snapDir:          fmt.Sprintf("%v-snapshot%d", conf.RaftDir, id),
 		confState:        raftpb.ConfState{},
 		snapshotterReady: make(chan *snap.Snapshotter, 1),
-		storeReadyC:      make(chan struct{}),
-		readyC:           make(chan struct{}),
 		snapCount:        defaultSnapshotCount,
 		stopC:            make(chan struct{}),
 		httpStopC:        make(chan struct{}),
@@ -130,10 +115,6 @@ func Setup(conf *config.Cluster, notifyCh chan<- *message.Message) (*Peer, error
 	go peer.startRaft()
 	peer.kvStore = newKVStore(<-peer.snapshotterReady, peer.commitC, peer.errorC, notifyCh)
 	peer.getSnapshot = func() ([]byte, error) { return peer.kvStore.getSnapshot() }
-	// Publish the store to the raft loop, then wait until node and transport
-	// initialization is complete before accepting membership events.
-	close(peer.storeReadyC)
-	<-peer.readyC
 
 	return peer, nil
 }
@@ -184,9 +165,20 @@ func (p *Peer) Leave(nodeId string) error {
 		return ErrInvalidID
 	}
 
+	if !p.IsApplyRight() {
+		return nil
+	}
+	cleanup := &message.Message{Type: message.NodeLeave, NodeID: p.conf.NodeName, Payload: []byte(nodeId)}
+	// A previous removal may already have changed membership. A normal
+	// replicated entry still cleans any registrations left behind.
+	if _, found := p.node.Status().Config.Voters.IDs()[id]; !found {
+		return p.Propose(cleanup)
+	}
+
 	cc := raftpb.ConfChange{
-		Type:   raftpb.ConfChangeRemoveNode,
-		NodeID: id,
+		Type:    raftpb.ConfChangeRemoveNode,
+		NodeID:  id,
+		Context: cleanup.MsgpackBytes(),
 	}
 
 	select {
@@ -196,66 +188,6 @@ func (p *Peer) Leave(nodeId string) error {
 		return errors.New("peer is shutting down")
 	case <-time.After(3 * time.Second):
 		return errors.New("leave node timeout: conf change channel is blocked")
-	}
-}
-
-func (p *Peer) DepartureComplete(nodeID string) bool {
-	select {
-	case <-p.stopC:
-		return false
-	default:
-	}
-	id, err := strconv.ParseUint(nodeID, 0, 64)
-	if err != nil || p.node == nil {
-		return false
-	}
-	_, found := p.node.Status().Config.Voters.IDs()[id]
-	return !found && !p.kvStore.HasValue(nodeID)
-}
-
-func (p *Peer) CleanupDeparture(nodeID string) error {
-	id, err := strconv.ParseUint(nodeID, 0, 64)
-	if err != nil {
-		return ErrInvalidID
-	}
-	if !p.IsApplyRight() {
-		return errors.New("not leader")
-	}
-	msg := &message.Message{Type: message.NodeLeave, NodeID: p.conf.NodeName, Payload: []byte(nodeID)}
-	if _, found := p.node.Status().Config.Voters.IDs()[id]; found {
-		// Replicate cleanup in the same ordered configuration change as removal.
-		cc := raftpb.ConfChange{Type: raftpb.ConfChangeRemoveNode, NodeID: id, Context: msg.MsgpackBytes()}
-		select {
-		case p.confChangeC <- cc:
-		case <-p.stopC:
-			return errors.New("peer is shutting down")
-		case <-time.After(time.Second):
-			return errors.New("leave proposal timed out")
-		}
-	} else if p.kvStore.HasValue(nodeID) {
-		// Older peers could remove a member without the cleanup entry.
-		if err := p.Propose(msg); err != nil {
-			return err
-		}
-	}
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-	timer := time.NewTimer(3 * time.Second)
-	defer timer.Stop()
-	for {
-		if p.DepartureComplete(nodeID) {
-			return nil
-		}
-		if !p.IsApplyRight() {
-			return errors.New("leadership lost")
-		}
-		select {
-		case <-ticker.C:
-		case <-p.stopC:
-			return errors.New("peer is shutting down")
-		case <-timer.C:
-			return errors.New("departure did not commit")
-		}
 	}
 }
 
@@ -321,7 +253,6 @@ func (p *Peer) startRaft() {
 
 	// signal replay has finished
 	p.snapshotterReady <- p.snapshotter
-	<-p.storeReadyC
 
 	npeers := make([]raft.Peer, len(p.peers))
 	for i := range p.peers {
@@ -345,9 +276,6 @@ func (p *Peer) startRaft() {
 	}
 
 	p.transport = &rafthttp.Transport{
-		// Let a fresh member discover the sender of Raft traffic, including
-		// a leader elected after the original bootstrap node was removed.
-		URLs:        p.localURLs,
 		Logger:      p.logger,
 		TLSInfo:     transport.TLSInfo{},
 		ID:          types.ID(p.id),
@@ -370,7 +298,6 @@ func (p *Peer) startRaft() {
 
 	go p.serveRaft()
 	go p.serveChannels()
-	close(p.readyC)
 }
 
 func (p *Peer) serveRaft() {
@@ -406,10 +333,13 @@ func (p *Peer) serveChannels() {
 	defer ticker.Stop()
 
 	// send proposals over raft
+	// Read the channel fields here, not inside the goroutine: shutdown() sets
+	// them to nil when the event loop below returns, which can happen before
+	// the goroutine has started running.
+	proposeC := p.proposeC
+	confChangeC := p.confChangeC
 	go func() {
 		confChangeCount := uint64(0)
-		proposeC := p.proposeC
-		confChangeC := p.confChangeC
 
 		for proposeC != nil || confChangeC != nil {
 			select {
@@ -621,7 +551,7 @@ func (p *Peer) publishEntries(ents []raftpb.Entry) (<-chan struct{}, bool) {
 					log.Info("[raft] node is added to the cluster", "node", cc.NodeID)
 				}
 			case raftpb.ConfChangeRemoveNode:
-				// Preserve log order with the surrounding subscription commands.
+				// Preserve the order of cleanup relative to ordinary subscription entries.
 				var cleanup message.Message
 				if cleanup.MsgpackLoad(cc.Context) == nil && cleanup.Type == message.NodeLeave {
 					if id, err := strconv.ParseUint(string(cleanup.Payload), 0, 64); err == nil && id == cc.NodeID {
@@ -731,14 +661,22 @@ func (p *Peer) Stop() {
 // goroutine on a single path means the event loop never races with Stop().
 func (p *Peer) shutdown() {
 	p.stopHTTP()
-	p.node.Stop()
-	close(p.commitC)
-	close(p.errorC)
-	// Keep the proposal channels open: external senders use stopC to
-	// observe shutdown, and sending to a closed channel would panic.
-	// The node itself is immutable after Setup; raft.Node methods can
-	// safely observe its stopped state.
-
+	if p.node != nil {
+		p.node.Stop()
+		p.node = nil
+	}
+	if p.commitC != nil {
+		close(p.commitC)
+		p.commitC = nil
+	}
+	if p.errorC != nil {
+		close(p.errorC)
+		p.errorC = nil
+	}
+	if p.confChangeC != nil {
+		close(p.confChangeC)
+		p.confChangeC = nil
+	}
 }
 
 func (p *Peer) stopHTTP() {
@@ -753,10 +691,8 @@ func (p *Peer) stopHTTP() {
 }
 
 func (p *Peer) IsApplyRight() bool {
-	select {
-	case <-p.stopC:
+	if p.node == nil {
 		return false
-	default:
 	}
 	// Use SoftState to check if the current node is the leader
 	status := p.node.Status()
@@ -764,10 +700,8 @@ func (p *Peer) IsApplyRight() bool {
 }
 
 func (p *Peer) GetLeader() (addr, id string) {
-	select {
-	case <-p.stopC:
+	if p.node == nil {
 		return "", ""
-	default:
 	}
 	status := p.node.Status()
 	leaderID := status.SoftState.Lead
@@ -789,12 +723,7 @@ func (p *Peer) GenPeersFile(file string) error {
 }
 
 func (p *Peer) Process(ctx context.Context, m raftpb.Message) error {
-	select {
-	case <-p.stopC:
-		return errors.New("peer is shutting down")
-	default:
-		return p.node.Step(ctx, m)
-	}
+	return p.node.Step(ctx, m)
 }
 
 func (p *Peer) IsIDRemoved(id uint64) bool {

@@ -434,6 +434,25 @@ func TestIndexTrimKeepsInlineSubscription(t *testing.T) {
 	require.Len(t, subs.InlineSubscriptions, 1)
 }
 
+// A filter ending in /# also matches its parent level [MQTT-4.7.1-2], for inline
+// subscriptions as well as for client and shared ones.
+func TestSubscribersInlineMultiLevelWildcardMatchesParent(t *testing.T) {
+	index := NewTopicsIndex()
+	index.Subscribe("cl1", packets.Subscription{Filter: "a/b/#"})
+	index.Subscribe("cl2", packets.Subscription{Filter: SharePrefix + "/tmp/a/b/#"})
+	index.InlineSubscribe(InlineSubscription{
+		Handler:      func(cl *Client, sub packets.Subscription, pk packets.Packet) {},
+		Subscription: packets.Subscription{Filter: "a/b/#", Identifier: 1},
+	})
+
+	for _, topic := range []string{"a/b", "a/b/c"} {
+		subs := index.Subscribers(topic)
+		require.Len(t, subs.Subscriptions, 1, topic)
+		require.Len(t, subs.Shared, 1, topic)
+		require.Len(t, subs.InlineSubscriptions, 1, topic)
+	}
+}
+
 func TestIndexSet(t *testing.T) {
 	index := NewTopicsIndex()
 	child := index.set("a/b/c", 0)
@@ -700,6 +719,7 @@ func TestMessagesPattern(t *testing.T) {
 	pks := []packets.Packet{
 		{TopicName: "$SYS/uptime", Payload: payload, FixedHeader: fh},
 		{TopicName: "$SYS/info", Payload: payload, FixedHeader: fh},
+		{TopicName: "a/b/c", Payload: payload, FixedHeader: fh},
 		{TopicName: "a/b/c/d", Payload: payload, FixedHeader: fh},
 		{TopicName: "a/b/c/e", Payload: payload, FixedHeader: fh},
 		{TopicName: "a/b/d/f", Payload: payload, FixedHeader: fh},
@@ -717,6 +737,8 @@ func TestMessagesPattern(t *testing.T) {
 		{"$SYS/#", 2},
 		{"#", len(pks) - 2},
 		{"a/b/c/+", 2},
+		{"a/b/c/#", 3},
+		{"a/+/c/#", 3},
 		{"a/+/c/+", 2},
 		{"+/+/+/d", 1},
 		{"q/w/e/#", 1},
@@ -724,7 +746,6 @@ func TestMessagesPattern(t *testing.T) {
 		{"q/#", 2},
 		{"asdf", 1},
 		{"", 0},
-		{"#", 6},
 	}
 
 	index := NewTopicsIndex()

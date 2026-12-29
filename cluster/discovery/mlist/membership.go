@@ -148,7 +148,7 @@ func (m *Membership) parseNodeMeta(meta []byte) map[string]string {
 }
 
 func (m *Membership) aliveMembers() []*memberlist.Node {
-	return m.event.members()
+	return m.list.Members()
 }
 
 func (m *Membership) GetNodeByIP(ipAddr net.IP) *memberlist.Node {
