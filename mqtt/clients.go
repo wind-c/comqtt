@@ -127,6 +127,7 @@ type Client struct {
 	ID           string                 // the client id.
 	ops          *ops                   // ops provides a reference to server ops.
 	sync.RWMutex                        // mutex
+	writeMu      sync.Mutex             // serializes socket writes without blocking NextPacketID or RLock readers
 	InheritWay   int                    // session inheritance way
 	Ext          map[string]interface{} // client extension.
 	ConnectedAt  time.Time              // time the client connected
@@ -735,8 +736,8 @@ func (cl *Client) WritePacket(pk packets.Packet) error {
 
 	nb := net.Buffers{buf.Bytes()}
 	n, err := func() (int64, error) {
-		cl.Lock()
-		defer cl.Unlock()
+		cl.writeMu.Lock()
+		defer cl.writeMu.Unlock()
 		return nb.WriteTo(cl.Net.Conn)
 	}()
 	if err != nil {
