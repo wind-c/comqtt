@@ -471,14 +471,14 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 		// marked stopped so the expiry sweeper can reap a kept session and
 		// publishers cannot observe this half-established connection.
 		expire := (cl.Properties.ProtocolVersion == 5 && cl.Properties.Props.SessionExpiryInterval == 0) || (cl.Properties.ProtocolVersion < 5 && cl.Properties.Clean)
+		cl.Stop(err)
+		s.hooks.OnDisconnect(cl, err, expire)
 		if expire && atomic.LoadUint32(&cl.State.isTakenOver) == 0 {
 			cl.ClearInflights(math.MaxInt64, 0)
 			s.UnsubscribeClient(cl)
 			s.Clients.CompareAndDelete(cl.ID, cl)
 		}
-		cl.Stop(err)
 		unlock()
-		s.hooks.OnDisconnect(cl, err, expire)
 		return err
 	}
 	// Keep the per-id establishment critical section until CONNACK has been
