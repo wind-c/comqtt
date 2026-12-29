@@ -106,6 +106,41 @@ func TestFailedConnackKeepsPersistentSession(t *testing.T) {
 		_, ok := s.Clients.Get("ephemeral")
 		require.False(t, ok, "expiring session must be removed after failed CONNACK")
 	})
+
+	t.Run("expiring reconnect cleans inherited session", func(t *testing.T) {
+		s := newServer()
+		existing, _, _ := newTestClient()
+		existing.ID = "inherit-ephemeral"
+		existing.Net.Conn = nil
+		existing.Properties.ProtocolVersion = 5
+		existing.Properties.Clean = false
+		existing.Properties.Props.SessionExpiryInterval = 3600
+		existing.Properties.Props.SessionExpiryIntervalFlag = true
+		sub := packets.Subscription{Filter: "a/b", Qos: 1}
+		existing.State.Subscriptions.Add(sub.Filter, sub)
+		isNew, _ := s.Topics.Subscribe(existing.ID, sub)
+		require.True(t, isNew)
+		s.Clients.Add(existing)
+		defer existing.Stop(nil)
+
+		serverConn, clientConn := net.Pipe()
+		defer clientConn.Close()
+		failing := &failWriteConn{Conn: serverConn, err: errors.New("connack write failed")}
+		go func() {
+			// Clean Start=0 with Session Expiry Interval=0 inherits the
+			// existing state but ends it when this connection closes.
+			_, _ = clientConn.Write(encodeConnect5("inherit-ephemeral", false, 0))
+		}()
+
+		cl := s.NewClient(failing, "tcp", "", false)
+		err := s.attachClient(cl, "tcp")
+		require.Error(t, err)
+
+		_, ok := s.Clients.Get("inherit-ephemeral")
+		require.False(t, ok, "expired inherited session must be removed after failed CONNACK")
+		require.Empty(t, s.Topics.Subscribers("a/b").Subscriptions, "inherited subscriptions must be cleaned up")
+		require.Zero(t, cl.State.Inflight.Len())
+	})
 }
 
 // #245: a publish racing a session takeover must not be skipped in the gap

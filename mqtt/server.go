@@ -461,20 +461,29 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 	unlock := s.establishMu.lock(cl.ID)
 	sessionPresent := s.inheritClientSession(pk, cl)
 	s.Clients.Add(cl) // [MQTT-4.1.0-1]
-	unlock()
 
 	err = s.SendConnack(cl, code, sessionPresent, nil) // [MQTT-3.1.4-5] [MQTT-3.2.0-1] [MQTT-3.2.0-2] &[MQTT-3.14.0-1]
 	if err != nil {
+		err = fmt.Errorf("ack connection packet: %w", err)
 		// The session state lives on cl now. Only discard it if the session
 		// expires with this connection; a persistent session must survive a
-		// connection that failed before CONNACK. The deferred cl.Stop below
-		// marks it disconnected so the expiry sweeper can still reap it.
+		// connection that failed before CONNACK. The connection is still
+		// marked stopped so the expiry sweeper can reap a kept session and
+		// publishers cannot observe this half-established connection.
 		expire := (cl.Properties.ProtocolVersion == 5 && cl.Properties.Props.SessionExpiryInterval == 0) || (cl.Properties.ProtocolVersion < 5 && cl.Properties.Clean)
-		if expire {
+		if expire && atomic.LoadUint32(&cl.State.isTakenOver) == 0 {
+			cl.ClearInflights(math.MaxInt64, 0)
+			s.UnsubscribeClient(cl)
 			s.Clients.CompareAndDelete(cl.ID, cl)
 		}
-		return fmt.Errorf("ack connection packet: %w", err)
+		cl.Stop(err)
+		unlock()
+		s.hooks.OnDisconnect(cl, err, expire)
+		return err
 	}
+	// Keep the per-id establishment critical section until CONNACK has been
+	// sent so a publish racing a takeover cannot be written before CONNACK.
+	unlock()
 
 	s.loop.willDelayed.Delete(cl.ID) // [MQTT-3.1.3-9]
 
