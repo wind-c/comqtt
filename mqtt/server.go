@@ -461,15 +461,29 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 	unlock := s.establishMu.lock(cl.ID)
 	sessionPresent := s.inheritClientSession(pk, cl)
 	s.Clients.Add(cl) // [MQTT-4.1.0-1]
-	unlock()
 
 	err = s.SendConnack(cl, code, sessionPresent, nil) // [MQTT-3.1.4-5] [MQTT-3.2.0-1] [MQTT-3.2.0-2] &[MQTT-3.14.0-1]
 	if err != nil {
-		// The client is registered at this point, and returning here skips the
-		// cleanup at the end of this function, so it has to be removed again.
-		s.Clients.CompareAndDelete(cl.ID, cl)
-		return fmt.Errorf("ack connection packet: %w", err)
+		err = fmt.Errorf("ack connection packet: %w", err)
+		// The session state lives on cl now. Only discard it if the session
+		// expires with this connection; a persistent session must survive a
+		// connection that failed before CONNACK. The connection is still
+		// marked stopped so the expiry sweeper can reap a kept session and
+		// publishers cannot observe this half-established connection.
+		expire := (cl.Properties.ProtocolVersion == 5 && cl.Properties.Props.SessionExpiryInterval == 0) || (cl.Properties.ProtocolVersion < 5 && cl.Properties.Clean)
+		cl.Stop(err)
+		s.hooks.OnDisconnect(cl, err, expire)
+		if expire && atomic.LoadUint32(&cl.State.isTakenOver) == 0 {
+			cl.ClearInflights(math.MaxInt64, 0)
+			s.UnsubscribeClient(cl)
+			s.Clients.CompareAndDelete(cl.ID, cl)
+		}
+		unlock()
+		return err
 	}
+	// Keep the per-id establishment critical section until CONNACK has been
+	// sent so a publish racing a takeover cannot be written before CONNACK.
+	unlock()
 
 	s.loop.willDelayed.Delete(cl.ID) // [MQTT-3.1.3-9]
 
@@ -1136,6 +1150,10 @@ func (s *Server) PublishToSubscribers(pk packets.Packet, local bool) {
 	}
 
 	for id, subs := range subscribers.Subscriptions {
+		// Serialize with session takeover for this client id so there is no
+		// window between removing the old client and adding the replacement
+		// where a publish would find no recipient and be dropped.
+		unlock := s.establishMu.lock(id)
 		if cl, ok := s.Clients.Get(id); ok {
 			if _, err := s.publishToClient(cl, subs, pk); err != nil {
 				if strings.HasPrefix(subs.Filter, "$share") {
@@ -1148,6 +1166,7 @@ func (s *Server) PublishToSubscribers(pk packets.Packet, local bool) {
 				}
 			}
 		}
+		unlock()
 	}
 
 	// publish results with local shared subscriptions
