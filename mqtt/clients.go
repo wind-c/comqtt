@@ -237,7 +237,9 @@ func (cl *Client) WriteLoop() {
 				return
 			}
 
-			if err := cl.WritePacket(*pk); err != nil {
+			if publishHasExpired(*pk, time.Now().Unix()) {
+				cl.discardInflightPacket(*pk, true)
+			} else if err := cl.WritePacket(*pk); err != nil {
 				cl.ops.log.Error("failed publishing packet", "error", err, "client", cl.ID, "packet", pk)
 				if errors.Is(err, packets.ErrPacketTooLarge) {
 					// [MQTT-3.1.2-25] discard packets that exceed the client's
@@ -356,6 +358,10 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 		if tk.FixedHeader.Type == packets.Publish {
 			// [MQTT-3.3.1-1] DUP=1 only for packets transmitted before.
 			tk.FixedHeader.Dup = !cl.State.Inflight.IsUnsent(tk.PacketID)
+			if publishHasExpired(tk, time.Now().Unix()) {
+				cl.discardInflightPacket(tk, false)
+				continue
+			}
 			if atomic.LoadInt32(&cl.State.Inflight.maximumSendQuota) > 0 &&
 				atomic.LoadInt32(&cl.State.Inflight.sendQuota) <= 0 {
 				// No receive quota available: leave the packet queued so the
@@ -397,10 +403,22 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 	return nil
 }
 
-// discardOversizedPacket removes an in-flight packet that exceeds the client's
-// Maximum Packet Size. [MQTT-3.1.2-25] requires the server to discard it
-// without sending it and behave as if it had completed sending that message.
-func (cl *Client) discardOversizedPacket(m packets.Packet, restoreSendQuota bool) {
+// publishHasExpired reports whether pk is a PUBLISH with an explicit expiry
+// deadline that has already elapsed.
+func publishHasExpired(pk packets.Packet, now int64) bool {
+	if pk.FixedHeader.Type != packets.Publish || pk.Properties.MessageExpiryInterval == 0 {
+		return false
+	}
+	expiry := pk.Expiry
+	if expiry <= 0 && pk.Created > 0 {
+		expiry = pk.Created + int64(pk.Properties.MessageExpiryInterval)
+	}
+	return expiry > 0 && expiry <= now
+}
+
+// discardInflightPacket removes an in-flight packet, notifies hooks, updates
+// Info.Inflight, and optionally restores a consumed send quota slot.
+func (cl *Client) discardInflightPacket(m packets.Packet, restoreSendQuota bool) {
 	var (
 		tk packets.Packet
 		ok bool
@@ -419,6 +437,13 @@ func (cl *Client) discardOversizedPacket(m packets.Packet, restoreSendQuota bool
 	if restoreSendQuota && tk.FixedHeader.Type == packets.Publish {
 		cl.State.Inflight.IncreaseSendQuota()
 	}
+}
+
+// discardOversizedPacket removes an in-flight packet that exceeds the client's
+// Maximum Packet Size. [MQTT-3.1.2-25] requires the server to discard it
+// without sending it and behave as if it had completed sending that message.
+func (cl *Client) discardOversizedPacket(m packets.Packet, restoreSendQuota bool) {
+	cl.discardInflightPacket(m, restoreSendQuota)
 }
 
 // ClearInflights deletes all inflight messages for the client, e.g. for a disconnected user with a clean session.
@@ -672,7 +697,11 @@ func (cl *Client) WritePacket(pk packets.Packet) error {
 	}
 
 	if pk.Expiry > 0 {
-		pk.Properties.MessageExpiryInterval = uint32(pk.Expiry - time.Now().Unix()) // [MQTT-3.3.2-6]
+		remaining := pk.Expiry - time.Now().Unix()
+		if remaining < 0 {
+			remaining = 0
+		}
+		pk.Properties.MessageExpiryInterval = uint32(remaining) // [MQTT-3.3.2-6]
 	}
 
 	pk.ProtocolVersion = cl.Properties.ProtocolVersion
