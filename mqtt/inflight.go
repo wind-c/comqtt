@@ -15,6 +15,7 @@ import (
 // Inflight is a map of InflightMessage keyed on packet id.
 type Inflight struct {
 	sync.RWMutex
+	sendQuotaMu         sync.Mutex                // serializes send quota updates with queue scheduling
 	internal            map[uint16]packets.Packet // outbound (server->client) inflight packets
 	inbound             map[uint16]packets.Packet // inbound (client->server) qos ack state
 	unsent              map[uint16]struct{}       // PUBLISH packets not yet transmitted to the client
@@ -284,6 +285,8 @@ func (i *Inflight) ResetReceiveQuota(n int32) {
 
 // DecreaseSendQuota reduces the send quota by 1.
 func (i *Inflight) DecreaseSendQuota() {
+	i.sendQuotaMu.Lock()
+	defer i.sendQuotaMu.Unlock()
 	for {
 		q := atomic.LoadInt32(&i.sendQuota)
 		if q <= 0 || atomic.CompareAndSwapInt32(&i.sendQuota, q, q-1) {
@@ -294,6 +297,8 @@ func (i *Inflight) DecreaseSendQuota() {
 
 // IncreaseSendQuota increases the send quota by 1.
 func (i *Inflight) IncreaseSendQuota() {
+	i.sendQuotaMu.Lock()
+	defer i.sendQuotaMu.Unlock()
 	for {
 		q := atomic.LoadInt32(&i.sendQuota)
 		if q >= atomic.LoadInt32(&i.maximumSendQuota) || atomic.CompareAndSwapInt32(&i.sendQuota, q, q+1) {
@@ -304,8 +309,50 @@ func (i *Inflight) IncreaseSendQuota() {
 
 // ResetSendQuota resets the send quota to the maximum allowed value.
 func (i *Inflight) ResetSendQuota(n int32) {
+	i.sendQuotaMu.Lock()
+	defer i.sendQuotaMu.Unlock()
 	atomic.StoreInt32(&i.sendQuota, n)
 	atomic.StoreInt32(&i.maximumSendQuota, n)
+}
+
+// tryReserveSendQuota reserves one send quota slot for id or marks the packet
+// as queued when no slot is available. The quota check, consumption and queue
+// marker are atomic with quota increases from acknowledgements.
+func (i *Inflight) tryReserveSendQuota(id uint16) bool {
+	i.sendQuotaMu.Lock()
+	defer i.sendQuotaMu.Unlock()
+	if atomic.LoadInt32(&i.maximumSendQuota) <= 0 {
+		return true
+	}
+	if q := atomic.LoadInt32(&i.sendQuota); q > 0 {
+		atomic.StoreInt32(&i.sendQuota, q-1)
+		return true
+	}
+	i.Lock()
+	if m, ok := i.internal[id]; ok {
+		m.Expiry = -1
+		i.internal[id] = m
+	}
+	i.Unlock()
+	return false
+}
+
+// nextImmediateWithQuota atomically consumes one send quota slot and returns
+// the next queued packet. It does nothing when no quota or queued packet is
+// available.
+func (i *Inflight) nextImmediateWithQuota() (packets.Packet, bool) {
+	i.sendQuotaMu.Lock()
+	defer i.sendQuotaMu.Unlock()
+	if atomic.LoadInt32(&i.sendQuota) <= 0 {
+		return packets.Packet{}, false
+	}
+	m, ok := i.NextImmediate()
+	if !ok {
+		return packets.Packet{}, false
+	}
+	q := atomic.LoadInt32(&i.sendQuota)
+	atomic.StoreInt32(&i.sendQuota, q-1)
+	return m, true
 }
 
 // ReleaseQuota restores the flow-control slots an inflight entry holds when it

@@ -356,14 +356,9 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 		if tk.FixedHeader.Type == packets.Publish {
 			// [MQTT-3.3.1-1] DUP=1 only for packets transmitted before.
 			tk.FixedHeader.Dup = !cl.State.Inflight.IsUnsent(tk.PacketID)
-			if atomic.LoadInt32(&cl.State.Inflight.maximumSendQuota) > 0 &&
-				atomic.LoadInt32(&cl.State.Inflight.sendQuota) <= 0 {
+			if !cl.State.Inflight.tryReserveSendQuota(tk.PacketID) {
 				// No receive quota available: leave the packet queued so the
 				// normal drain path sends it once an acknowledgement frees a slot.
-				if tk.Expiry >= 0 {
-					tk.Expiry = -1
-					cl.State.Inflight.Set(tk)
-				}
 				cl.ops.hooks.OnQosPublish(cl, tk, tk.Created, 0)
 				continue
 			}
@@ -375,7 +370,7 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 			if errors.Is(err, packets.ErrPacketTooLarge) {
 				// [MQTT-3.1.2-25] discard the oversized packet and continue
 				// with the remaining queue instead of aborting the connection.
-				cl.discardOversizedPacket(tk, false)
+				cl.discardOversizedPacket(tk, tk.FixedHeader.Type == packets.Publish)
 				continue
 			}
 			return err
@@ -383,7 +378,6 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 
 		if tk.FixedHeader.Type == packets.Publish {
 			cl.State.Inflight.MarkPublishSent(tk.PacketID) // [MQTT-3.3.1-1] [MQTT-3.3.1-3]
-			cl.State.Inflight.DecreaseSendQuota()
 		}
 
 		if tk.FixedHeader.Type == packets.Puback || tk.FixedHeader.Type == packets.Pubcomp {
