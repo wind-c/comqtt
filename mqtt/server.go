@@ -474,6 +474,7 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 	s.loop.willDelayed.Delete(cl.ID) // [MQTT-3.1.3-9]
 
 	if sessionPresent {
+		cl.ClearExpiredInflights(time.Now().Unix(), math.MaxInt32) // restored messages may have expired while the server was down
 		err = cl.ResendInflightMessages(true)
 		if err != nil {
 			return fmt.Errorf("resend inflight: %w", err)
@@ -1214,7 +1215,11 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		if ok := cl.State.Inflight.Set(storeOut); ok { // [MQTT-4.3.2-3] [MQTT-4.3.3-3]
 			cl.State.Inflight.MarkUnsent(storeOut.PacketID)
 			atomic.AddInt64(&s.Info.Inflight, 1)
-			s.hooks.OnQosPublish(cl, storeOut, storeOut.Created, 0)
+			sent := storeOut.Created
+			if cl.Net.Conn == nil || cl.Closed() {
+				sent = 0 // so that loadInflight can tell it was never sent
+			}
+			s.hooks.OnQosPublish(cl, storeOut, sent, 0)
 			cl.State.Inflight.DecreaseSendQuota()
 		}
 
@@ -1965,8 +1970,29 @@ func (s *Server) loadClients(v []storage.Client) {
 // loadInflight restores inflight messages from the datastore.
 func (s *Server) loadInflight(v []storage.Message) {
 	for _, msg := range v {
-		if client, ok := s.Clients.Get(msg.Origin); ok {
-			client.State.Inflight.Set(msg.ToPacket())
+		pk := msg.ToPacket()
+		if isInboundAck(pk) {
+			// The PUBREC is stored before the message is passed on. If the server stopped in
+			// between, restoring it would make the client's retry a duplicate, and the message
+			// would be lost. If the server stopped later, the retry is passed on a second time.
+			continue
+		}
+
+		// v2.6.8 has the client only in the key, and bolt and redis the packet id too.
+		if i := strings.LastIndex(msg.ID, ":out:"); msg.Client == "" && i >= 0 {
+			id, _ := strconv.ParseUint(msg.ID[i+len(":out:"):], 10, 16)
+			msg.Client, pk.PacketID = strings.TrimPrefix(msg.ID[:i], storage.InflightKey+"_"), uint16(id)
+		}
+
+		client, ok := s.Clients.Get(msg.Client)
+		if !ok || pk.PacketID == 0 {
+			continue
+		}
+
+		s.setPacketExpiry(&pk)
+		client.State.Inflight.Set(pk)
+		if msg.Sent == 0 { // DUP=0, and it still expires
+			client.State.Inflight.MarkUnsent(pk.PacketID)
 		}
 	}
 }

@@ -3449,10 +3449,10 @@ func TestServerLoadInflightMessages(t *testing.T) {
 	require.Equal(t, 3, s.Clients.Len())
 
 	v := []storage.Message{
-		{Origin: "mochi", PacketID: 1, Payload: []byte("hello world"), TopicName: "a/b/c"},
-		{Origin: "mochi", PacketID: 2, Payload: []byte("yes"), TopicName: "a/b/c"},
-		{Origin: "zen", PacketID: 3, Payload: []byte("hello world"), TopicName: "a/b/c"},
-		{Origin: "mochi-co", PacketID: 4, Payload: []byte("hello world"), TopicName: "a/b/c"},
+		{Client: "mochi", PacketID: 1, Payload: []byte("hello world"), TopicName: "a/b/c"},
+		{Client: "mochi", PacketID: 2, Payload: []byte("yes"), TopicName: "a/b/c"},
+		{Client: "zen", PacketID: 3, Payload: []byte("hello world"), TopicName: "a/b/c"},
+		{Client: "mochi-co", PacketID: 4, Payload: []byte("hello world"), TopicName: "a/b/c"},
 	}
 	s.loadInflight(v)
 
@@ -3469,6 +3469,102 @@ func TestServerLoadInflightMessages(t *testing.T) {
 	require.True(t, ok)
 	msg, ok = cl.State.Inflight.Get(4)
 	require.True(t, ok)
+}
+
+// v2.6.8 stored the client of a message only in its key, and on bolt and redis the packet id too.
+func TestServerLoadInflightFromKey(t *testing.T) {
+	s := newServer()
+	s.loadClients([]storage.Client{{ID: "sub:1"}, {ID: "pub"}, {ID: "a:out:b"}})
+
+	publish := packets.FixedHeader{Type: packets.Publish, Qos: 1}
+	s.loadInflight([]storage.Message{
+		{ID: "pub:out:9", Client: "a:out:b", PacketID: 6, FixedHeader: publish}, // a hook with other keys
+		{ID: "ifm_a:out:b:out:7", Origin: "pub", FixedHeader: publish},
+		{ID: "ifm_sub:1:out:17", Origin: "pub", FixedHeader: publish}, // bolt, badger
+		{ID: "sub:1:out:18", Origin: "pub", FixedHeader: publish},     // redis
+		{ID: "ifm_pub:out:0", Origin: "pub", FixedHeader: publish},    // written when it was restored to the publisher
+		{ID: "ifm_sub:1:9", Origin: "pub", FixedHeader: publish},      // before v2.6.8, may have been delivered
+	})
+
+	sub, _ := s.Clients.Get("sub:1")
+	require.Equal(t, []uint16{17, 18}, packetIDs(t, sub.State.Inflight.GetAll(false)))
+	pub, _ := s.Clients.Get("pub")
+	require.Zero(t, pub.State.Inflight.Len())
+	named, _ := s.Clients.Get("a:out:b")
+	require.Equal(t, []uint16{6, 7}, packetIDs(t, named.State.Inflight.GetAll(false)))
+}
+
+// The PUBREC of a client's own publish is stored before the message is passed on. If the
+// server stopped in between, the client's retry has to be passed on, not only acknowledged.
+func TestServerLoadInflightSkipsInboundAcks(t *testing.T) {
+	s := newServer()
+	s.loadClients([]storage.Client{{ID: "pub"}, {ID: "sub"}})
+	s.loadSubscriptions([]storage.Subscription{{Client: "sub", Filter: "a/b/c", Qos: 2}})
+	s.loadInflight([]storage.Message{
+		{ID: "ifm_pub:in:5", Client: "pub", PacketID: 5, FixedHeader: packets.FixedHeader{Type: packets.Pubrec}},
+	})
+
+	pub, _ := s.Clients.Get("pub")
+	pub.State.Inflight.ResetReceiveQuota(1)
+	retry := packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 2, Dup: true},
+		TopicName:   "a/b/c",
+		PacketID:    5,
+	}
+	require.NoError(t, s.processPublish(pub, retry))
+
+	sub, _ := s.Clients.Get("sub")
+	require.Equal(t, 1, sub.State.Inflight.Len())
+}
+
+func TestServerLoadInflightExpiry(t *testing.T) {
+	s := newServer()
+	s.Options.Capabilities.MaximumMessageExpiryInterval = 1000
+	s.loadClients([]storage.Client{{ID: "zen"}})
+	msg := storage.Message{Client: "zen", Created: 5000, FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1}}
+	queued, short, sent := msg, msg, msg
+	queued.PacketID = 1
+	short.PacketID, short.Properties.MessageExpiryInterval = 2, 10
+	sent.PacketID, sent.Properties.MessageExpiryInterval, sent.Sent = 3, 10, 5000 // must complete its handshake
+	s.loadInflight([]storage.Message{queued, short, sent})
+
+	cl, _ := s.Clients.Get("zen")
+	s.clearExpiredInflights(5010)
+	require.Equal(t, []uint16{1, 2, 3}, packetIDs(t, cl.State.Inflight.GetAll(false)))
+	s.clearExpiredInflights(5011)
+	require.Equal(t, []uint16{1, 3}, packetIDs(t, cl.State.Inflight.GetAll(false)))
+	s.clearExpiredInflights(6001)
+	require.Equal(t, []uint16{3}, packetIDs(t, cl.State.Inflight.GetAll(false)))
+}
+
+// A client may return before the first sweep after a restart. It must not get
+// messages that expired while the server was down [MQTT-3.3.2-5].
+func TestEstablishConnectionSkipsExpiredInflight(t *testing.T) {
+	s := newServer()
+	defer s.Close()
+	s.Options.Capabilities.MaximumMessageExpiryInterval = 1000
+	s.loadClients([]storage.Client{{ID: "zen", ProtocolVersion: 5}})
+	msg := storage.Message{
+		Client:      "zen",
+		FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+		TopicName:   "a/b/c",
+		Created:     time.Now().Unix() - 50,
+	}
+	expired, valid := msg, msg
+	expired.PacketID, expired.Payload, expired.Properties.MessageExpiryInterval = 1, []byte("expired"), 10
+	valid.PacketID, valid.Payload, valid.Properties.MessageExpiryInterval = 2, []byte("valid"), 100
+	s.loadInflight([]storage.Message{expired, valid})
+
+	r, w := net.Pipe()
+	go func() { _ = s.EstablishConnection("tcp", r) }()
+	go func() {
+		_, _ = w.Write(packets.TPacketData[packets.Connect].Get(packets.TConnectMqtt5).RawBytes)
+		_, _ = w.Write(packets.TPacketData[packets.Disconnect].Get(packets.TDisconnect).RawBytes)
+	}()
+	got, err := io.ReadAll(w)
+	require.NoError(t, err)
+	require.Contains(t, string(got), "valid")
+	require.NotContains(t, string(got), "expired")
 }
 
 func TestServerLoadRetainedMessages(t *testing.T) {

@@ -89,11 +89,12 @@ type Message struct {
 	Payload     []byte              `json:"payload"`                 // the message payload (if retained)
 	T           string              `json:"t,omitempty"`             // the data type
 	ID          string              `json:"id,omitempty" storm:"id"` // the storage key
+	Client      string              `json:"client,omitempty"`        // the id of the client the message is for (if inflight)
 	Origin      string              `json:"origin"`                  // the id of the client who sent the message
 	TopicName   string              `json:"topic_name"`              // the topic the message was sent to (if retained)
 	FixedHeader packets.FixedHeader `json:"fixedheader"`             // the header properties of the message
 	Created     int64               `json:"created"`                 // the time the message was created in unixtime
-	Sent        int64               `json:"sent,omitempty"`          // the last time the message was sent (for retries) in unixtime (if inflight)
+	Sent        int64               `json:"sent,omitempty"`          // the last time the message was sent (for retries) in unixtime (if inflight), 0 if it was queued for an offline client
 	PacketID    uint16              `json:"packet_id"`               // the unique id of the packet (if inflight)
 }
 
