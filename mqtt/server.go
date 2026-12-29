@@ -771,8 +771,8 @@ func (s *Server) processPacket(cl *Client, pk packets.Packet) error {
 		return err
 	}
 
-	for cl.State.Inflight.Len() > 0 && atomic.LoadInt32(&cl.State.Inflight.sendQuota) > 0 {
-		next, ok := cl.State.Inflight.NextImmediate()
+	for {
+		next, ok := cl.State.Inflight.nextImmediateWithQuota()
 		if !ok {
 			break
 		}
@@ -782,8 +782,8 @@ func (s *Server) processPacket(cl *Client, pk packets.Packet) error {
 		err := cl.WritePacket(next)
 		if errors.Is(err, packets.ErrPacketTooLarge) {
 			// [MQTT-3.1.2-25] discard the oversized packet; its send quota
-			// has not been consumed yet in this drain path.
-			cl.discardOversizedPacket(next, false)
+			// was reserved by nextImmediateWithQuota.
+			cl.discardOversizedPacket(next, true)
 			continue
 		}
 		if next.FixedHeader.Type == packets.Publish {
@@ -794,7 +794,6 @@ func (s *Server) processPacket(cl *Client, pk packets.Packet) error {
 		} else if ok := cl.State.Inflight.deletePacket(next); ok {
 			atomic.AddInt64(&s.Info.Inflight, -1)
 		}
-		cl.State.Inflight.DecreaseSendQuota()
 		// Preserve the previous behaviour of sending at most one queued packet
 		// successfully per inbound packet; the loop only skips discarded
 		// oversized packets.
@@ -1209,20 +1208,14 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		storeOut.Properties.TopicAlias = 0
 		storeOut.Properties.TopicAliasFlag = false
 
-		sentQuota := atomic.LoadInt32(&cl.State.Inflight.sendQuota)
-
 		if ok := cl.State.Inflight.Set(storeOut); ok { // [MQTT-4.3.2-3] [MQTT-4.3.3-3]
 			cl.State.Inflight.MarkUnsent(storeOut.PacketID)
 			atomic.AddInt64(&s.Info.Inflight, 1)
 			s.hooks.OnQosPublish(cl, storeOut, storeOut.Created, 0)
-			cl.State.Inflight.DecreaseSendQuota()
-		}
-
-		if sentQuota == 0 && atomic.LoadInt32(&cl.State.Inflight.maximumSendQuota) > 0 {
-			out.Expiry = -1
-			storeOut.Expiry = -1
-			cl.State.Inflight.Set(storeOut)
-			return out, nil
+			if !cl.State.Inflight.tryReserveSendQuota(storeOut.PacketID) {
+				out.Expiry = -1
+				return out, nil
+			}
 		}
 	}
 
