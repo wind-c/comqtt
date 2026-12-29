@@ -225,7 +225,7 @@ func (p *Peer) Lookup(key string) []string {
 	return p.fsm.Lookup(key)
 }
 
-func (p *Peer) DelByNode(node string) int {
+func (p *Peer) DelByNode(node string) []string {
 	return p.fsm.DelByNode(node)
 }
 
@@ -288,6 +288,14 @@ func (p *Peer) Leave(nodeId string) error {
 	if !p.IsApplyRight() {
 		// not leader cannot remove a node
 		return nil
+	}
+
+	// Commit the subscription cleanup before changing the voter set.
+	// A node that never registered a filter needs no additional log entry.
+	if p.fsm.HasValue(nodeId) {
+		if err := p.Propose(&message.Message{Type: message.NodeLeave, NodeID: string(p.config.LocalID), Payload: []byte(nodeId)}); err != nil {
+			return err
+		}
 	}
 
 	cf := p.raft.GetConfiguration()

@@ -52,7 +52,7 @@ func (s *KVStore) Lookup(key string) []string {
 	return s.Get(key)
 }
 
-func (s *KVStore) DelByNode(node string) int {
+func (s *KVStore) DelByNode(node string) []string {
 	return s.DelByValue(node)
 }
 
@@ -88,6 +88,13 @@ func (s *KVStore) readCommits() {
 				deliverable = s.Add(filter, msg.NodeID)
 			} else if msg.Type == packets.Unsubscribe {
 				deliverable = s.Del(filter, msg.NodeID)
+			} else if msg.Type == message.NodeLeave {
+				for _, removed := range s.DelByNode(filter) {
+					if s.notifyCh != nil {
+						s.notifyCh <- &message.Message{Type: packets.Unsubscribe, NodeID: filter, Payload: []byte(removed)}
+					}
+				}
+				continue
 			} else {
 				continue
 			}

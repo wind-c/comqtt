@@ -165,9 +165,20 @@ func (p *Peer) Leave(nodeId string) error {
 		return ErrInvalidID
 	}
 
+	if !p.IsApplyRight() {
+		return nil
+	}
+	cleanup := &message.Message{Type: message.NodeLeave, NodeID: p.conf.NodeName, Payload: []byte(nodeId)}
+	// A previous removal may already have changed membership. A normal
+	// replicated entry still cleans any registrations left behind.
+	if _, found := p.node.Status().Config.Voters.IDs()[id]; !found {
+		return p.Propose(cleanup)
+	}
+
 	cc := raftpb.ConfChange{
-		Type:   raftpb.ConfChangeRemoveNode,
-		NodeID: id,
+		Type:    raftpb.ConfChangeRemoveNode,
+		NodeID:  id,
+		Context: cleanup.MsgpackBytes(),
 	}
 
 	select {
@@ -196,7 +207,7 @@ func (p *Peer) Lookup(key string) []string {
 	return rs
 }
 
-func (p *Peer) DelByNode(node string) int {
+func (p *Peer) DelByNode(node string) []string {
 	return p.kvStore.DelByNode(node)
 }
 
@@ -540,6 +551,13 @@ func (p *Peer) publishEntries(ents []raftpb.Entry) (<-chan struct{}, bool) {
 					log.Info("[raft] node is added to the cluster", "node", cc.NodeID)
 				}
 			case raftpb.ConfChangeRemoveNode:
+				// Preserve the order of cleanup relative to ordinary subscription entries.
+				var cleanup message.Message
+				if cleanup.MsgpackLoad(cc.Context) == nil && cleanup.Type == message.NodeLeave {
+					if id, err := strconv.ParseUint(string(cleanup.Payload), 0, 64); err == nil && id == cc.NodeID {
+						data = append(data, cc.Context)
+					}
+				}
 				//if cc.NodeID == p.id {
 				//	logger.Info().Uint64("node", p.id).Msg("[raft] node is removed from the cluster. shutting down.")
 				//	return nil, false

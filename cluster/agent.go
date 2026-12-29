@@ -323,7 +323,18 @@ func (a *Agent) processNodeEvent() {
 					prompt = "raft join"
 				}
 			} else if event.Type == discovery.EventLeave {
-				err = a.raftPeer.Leave(nodeName)
+				if nodeName != a.GetLocalName() {
+					if a.raftPeer.IsApplyRight() {
+						err = a.raftPeer.Leave(nodeName)
+					} else if _, leader := a.raftPeer.GetLeader(); leader != "" && leader != nodeName {
+						msg := &message.Message{Type: message.NodeLeave, NodeID: a.GetLocalName(), Payload: []byte(nodeName)}
+						if a.Config.GrpcEnable {
+							a.grpcClientManager.RelayRaftApply(leader, msg)
+						} else {
+							err = a.membership.SendToNode(leader, msg.MsgpackBytes())
+						}
+					}
+				}
 				if a.Config.GrpcEnable {
 					a.grpcClientManager.RemoveGrpcClient(nodeName)
 				}
@@ -347,6 +358,13 @@ func (a *Agent) processRelayMsg(msg *message.Message) {
 		OnJoinLog(msg.NodeID, addr, "raft join", err)
 	case packets.Subscribe, packets.Unsubscribe:
 		a.raftPropose(msg)
+	case message.NodeLeave:
+		nodeName := string(msg.Payload)
+		// Treat a relay as an intent, not an unconditional log entry. A
+		// delayed relay must not remove a broker that has rejoined.
+		if nodeName != "" && nodeName != a.GetLocalName() && a.raftPeer.IsApplyRight() && a.getNodeMember(nodeName) == nil {
+			OnJoinLog(nodeName, "", "raft leave", a.raftPeer.Leave(nodeName))
+		}
 	case packets.Publish:
 		pk := packets.Packet{FixedHeader: packets.FixedHeader{Type: packets.Publish}}
 		pk.ProtocolVersion = msg.ProtocolVersion
@@ -354,7 +372,7 @@ func (a *Agent) processRelayMsg(msg *message.Message) {
 		if err := a.readFixedHeader(msg.Payload, &pk.FixedHeader); err != nil {
 			return
 		}
-		offset := len(msg.Payload) - pk.FixedHeader.Remaining          // Unpack fixedheader.
+		offset := len(msg.Payload) - pk.FixedHeader.Remaining // Unpack fixedheader.
 		if offset < 0 {
 			// The peer declared a body longer than the payload it sent, so
 			// there is nothing to unpack.

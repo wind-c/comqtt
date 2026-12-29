@@ -15,6 +15,10 @@ const (
 	Reserved byte = iota + 21
 	RaftJoin
 	RaftApply
+	// NodeLeave is a replicated cleanup entry. Its payload is the name of a
+	// node that has left the cluster; applying it drops that node from every
+	// filter registration it held.
+	NodeLeave
 )
 
 //go:generate msgp -io=false
