@@ -465,7 +465,8 @@ func (h *Hooks) OnRetainPublished(cl *Client, pk packets.Packet) {
 
 // OnQosPublish is called when a publish packet with Qos >= 1 is issued to a subscriber.
 // In other words, this method is called when a new inflight message is created or resent.
-// It is typically used to store a new inflight message.
+// It is typically used to store a new inflight message. Sent is 0 for a message which
+// is queued for an offline client.
 func (h *Hooks) OnQosPublish(cl *Client, pk packets.Packet, sent int64, resends int) {
 	for _, hook := range h.GetAll() {
 		if hook.Provides(OnQosPublish) {

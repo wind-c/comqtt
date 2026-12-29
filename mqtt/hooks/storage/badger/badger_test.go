@@ -416,6 +416,7 @@ func TestOnQosPublishThenQOSComplete(t *testing.T) {
 		},
 		Payload:   []byte("hello"),
 		TopicName: "a/b/c",
+		PacketID:  7,
 	}
 
 	h.OnQosPublish(client, pk, time.Now().Unix(), 0)
@@ -425,6 +426,8 @@ func TestOnQosPublishThenQOSComplete(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, pk.TopicName, r.TopicName)
 	require.Equal(t, pk.Payload, r.Payload)
+	require.Equal(t, client.ID, r.Client)
+	require.Equal(t, pk.PacketID, r.PacketID)
 
 	// ensure dates are properly saved
 	require.True(t, r.Sent > 0)
