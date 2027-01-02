@@ -437,19 +437,31 @@ func TestIndexTrimKeepsInlineSubscription(t *testing.T) {
 // A filter ending in /# also matches its parent level [MQTT-4.7.1-2], for inline
 // subscriptions as well as for client and shared ones.
 func TestSubscribersInlineMultiLevelWildcardMatchesParent(t *testing.T) {
-	index := NewTopicsIndex()
-	index.Subscribe("cl1", packets.Subscription{Filter: "a/b/#"})
-	index.Subscribe("cl2", packets.Subscription{Filter: SharePrefix + "/tmp/a/b/#"})
-	index.InlineSubscribe(InlineSubscription{
-		Handler:      func(cl *Client, sub packets.Subscription, pk packets.Packet) {},
-		Subscription: packets.Subscription{Filter: "a/b/#", Identifier: 1},
-	})
+	for _, tt := range []struct {
+		filter string
+		topic  string
+		want   int
+	}{
+		{"a/b/#", "a/b", 1},
+		{"a/b/#", "a/b/c", 1},
+		{"a/+/#", "a/b", 1},
+		{"+/#", "a", 1},
+		{"+/#", "$SYS", 0},
+	} {
+		t.Run(tt.filter+" vs "+tt.topic, func(t *testing.T) {
+			index := NewTopicsIndex()
+			index.Subscribe("cl1", packets.Subscription{Filter: tt.filter})
+			index.Subscribe("cl2", packets.Subscription{Filter: SharePrefix + "/tmp/" + tt.filter})
+			index.InlineSubscribe(InlineSubscription{
+				Handler:      func(cl *Client, sub packets.Subscription, pk packets.Packet) {},
+				Subscription: packets.Subscription{Filter: tt.filter, Identifier: 1},
+			})
 
-	for _, topic := range []string{"a/b", "a/b/c"} {
-		subs := index.Subscribers(topic)
-		require.Len(t, subs.Subscriptions, 1, topic)
-		require.Len(t, subs.Shared, 1, topic)
-		require.Len(t, subs.InlineSubscriptions, 1, topic)
+			subs := index.Subscribers(tt.topic)
+			require.Len(t, subs.Subscriptions, tt.want)
+			require.Len(t, subs.Shared, tt.want)
+			require.Len(t, subs.InlineSubscriptions, tt.want)
+		})
 	}
 }
 

@@ -630,6 +630,11 @@ func (x *TopicsIndex) scanSubscribers(topic string, d int, n *particle, subs *Su
 
 	key, hasNext := isolateParticle(topic, d)
 	for _, partKey := range []string{key, "+"} {
+		// A leading + cannot match a topic starting with $ [MQTT-4.7.2-1].
+		if d == 0 && partKey == "+" && topic[0] == '$' {
+			continue
+		}
+
 		if particle := n.particles.get(partKey); particle != nil { // [MQTT-3.3.2-3]
 			if hasNext {
 				x.scanSubscribers(topic, d+1, particle, subs)
@@ -638,7 +643,7 @@ func (x *TopicsIndex) scanSubscribers(topic string, d int, n *particle, subs *Su
 				x.gatherSharedSubscriptions(particle, subs)
 				x.gatherInlineSubscriptions(particle, subs)
 
-				if wild := particle.particles.get("#"); wild != nil && partKey != "+" {
+				if wild := particle.particles.get("#"); wild != nil {
 					x.gatherSubscriptions(topic, wild, subs) // also match any subs where filter/# is filter as per 4.7.1.2
 					x.gatherSharedSubscriptions(wild, subs)
 					x.gatherInlineSubscriptions(wild, subs)
